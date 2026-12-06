@@ -1,0 +1,13 @@
+C:\Engineering\StuctAutoDetailing2025\bin\x64\Debug\net10.0-windows\StructAutoDetailing.deps.json
+C:\Engineering\StuctAutoDetailing2025\bin\x64\Debug\net10.0-windows\StructAutoDetailing.dll
+C:\Engineering\StuctAutoDetailing2025\bin\x64\Debug\net10.0-windows\StructAutoDetailing.pdb
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.csproj.AssemblyReference.cache
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.GeneratedMSBuildEditorConfig.editorconfig
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.AssemblyInfoInputs.cache
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.AssemblyInfo.cs
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.csproj.CoreCompileInputs.cache
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.sourcelink.json
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.dll
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\refint\StructAutoDetailing.dll
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\StructAutoDetailing.pdb
+C:\Engineering\StuctAutoDetailing2025\obj\x64\Debug\net10.0-windows\ref\StructAutoDetailing.dll

@@ -5,19 +5,16 @@ Revit add-in for automating dimensions on precast concrete assemblies.
 ## Prerequisites
 
 - Windows and Git.
-- Autodesk Revit 2027 installed on the development machine. This project
+- Autodesk Revit 2025 installed on the development machine. This project
   references the Revit API assemblies installed with Revit; the add-in must be
   built against the Revit version it will run in.
-- Install the latest Windows x64 **.NET SDK** from
+- Install the Windows x64 **.NET 10 SDK** from
   [dotnet.microsoft.com/download](https://dotnet.microsoft.com/download).
-  Also install the **.NET Framework 4.8 Developer Pack** (targeting pack) from
-  [Microsoft's .NET Framework downloads](https://dotnet.microsoft.com/en-us/download/dotnet-framework/net48).
-  Installing only the .NET runtime is not sufficient to build this project.
-  Alternatively, Visual Studio users can select the **.NET desktop development**
-  workload and **.NET Framework 4.8 targeting pack** in Visual Studio Installer.
+  The installed Revit 2025.5 API assemblies target .NET 10, so this project
+  targets `net10.0-windows`.
 - The project currently expects the Revit API at
-  `C:\Program Files\Autodesk\Revit 2027\RevitAPI.dll` and
-  `C:\Program Files\Autodesk\Revit 2027\RevitAPIUI.dll`.
+  `C:\Program Files\Autodesk\Revit 2025\RevitAPI.dll` and
+  `C:\Program Files\Autodesk\Revit 2025\RevitAPIUI.dll`.
 
 If Revit is installed elsewhere, or you are targeting a different Revit year,
 edit the `RevitAPI` and `RevitAPIUI` `HintPath` values in
@@ -26,46 +23,43 @@ before building.
 
 ## Clone, restore, and build
 
-Install Git, Revit 2027, the .NET SDK, and the .NET Framework 4.8 Developer
-Pack first. Then open PowerShell and run:
+Install Git, Revit 2025, and the .NET 10 SDK first. Then open PowerShell and run:
 
 ```powershell
 git clone https://github.com/lushdash-sh/PPS_Automation_Revit.git
 cd PPS_Automation_Revit
 dotnet --info
 dotnet restore .\StructAutoDetailing.csproj
-dotnet build .\StructAutoDetailing.csproj --configuration Release
+dotnet build .\StructAutoDetailing.csproj --configuration Debug
 ```
 
 `dotnet restore` restores NuGet dependencies declared by the project. It does
-not install the .NET SDK, .NET Framework targeting pack, Revit, or Revit API
-assemblies. The current project has no third-party `PackageReference` entries;
+not install the .NET SDK, Revit, or Revit API assemblies. The current project
+has no third-party `PackageReference` entries;
 the Revit API assemblies are supplied by the local Revit installation and are
 referenced through the project file.
 
-If restore or build reports that the .NET Framework 4.8 reference assemblies
-are missing, install the .NET Framework 4.8 Developer Pack and rerun the build.
 If it reports a missing Revit API DLL, correct the API `HintPath` values as
 described above.
 
 The output DLL is:
 
 ```text
-bin\Release\net48\StructAutoDetailing.dll
+bin\Debug\net10.0-windows\StructAutoDetailing.dll
 ```
 
 ## Installation and deployment
 
 1. Ensure the target machine has the matching Revit version installed.
-2. Copy `bin\Release\net48\StructAutoDetailing.dll` to a permanent location on
+2. Copy `bin\Debug\net10.0-windows\StructAutoDetailing.dll` to a permanent location on
    that machine. For example, the following PowerShell commands install it
-   under the current user's Revit 2027 Addins folder:
+   under the current user's Revit 2025 Addins folder:
 
    ```powershell
-   $revitYear = "2027"
+   $revitYear = "2025"
    $addinDir = Join-Path $env:APPDATA "Autodesk\Revit\Addins\$revitYear"
    New-Item -ItemType Directory -Force -Path $addinDir
-   Copy-Item .\bin\Release\net48\StructAutoDetailing.dll $addinDir
+   Copy-Item .\bin\Debug\net10.0-windows\StructAutoDetailing.dll $addinDir
    ```
 
 3. Create `StructAutoDetailing.addin` in `$addinDir`. In the manifest below,
@@ -80,7 +74,7 @@ bin\Release\net48\StructAutoDetailing.dll
    <RevitAddIns>
      <AddIn Type="Application">
        <Name>StructAuto Detailing UI</Name>
-       <Assembly>C:\Users\YOUR_USER\AppData\Roaming\Autodesk\Revit\Addins\2027\StructAutoDetailing.dll</Assembly>
+       <Assembly>C:\Users\YOUR_USER\AppData\Roaming\Autodesk\Revit\Addins\2025\StructAutoDetailing.dll</Assembly>
        <AddInId>b84a9e25-15a0-410a-814a-71eaec8b6c45</AddInId>
        <FullClassName>StructAutoDetailing.App</FullClassName>
        <VendorId>YOUR_4_CHARACTER_VENDOR_ID</VendorId>
@@ -96,7 +90,7 @@ bin\Release\net48\StructAutoDetailing.dll
 
 4. Save the manifest as
    `%appdata%\Autodesk\Revit\Addins\[Year]\StructAutoDetailing.addin` (use the
-   actual Revit year, such as `2027`).
+   actual Revit year, such as `2025`).
 5. Restart Revit. The add-in should appear on the **PPS Shop Tools** ribbon tab.
 
 The DLL does not need to be rebuilt for a user's Windows profile path. The
@@ -111,9 +105,13 @@ project file, which must exist on the build machine.
    can clean up its own previous runs.
 3. Open the **PPS Shop Tools** ribbon tab.
 4. Click **Smart Column Dimensioning**, **Smart Wall Dimensioning** or **Smart Beam Dimensioning**.
-5. When prompted, select the main precast assembly in the view.
-6. The command processes the assembly geometry and places dimension tiers
-   according to the implemented detailing rules.
+5. When prompted, select the main column or assembly in the view.
+6. The column command analyzes assembly members and nearby visible families and
+   rebar before showing the dimension options, including components not assigned
+   to the assembly. It lists only detected options and adds editable rows for
+   additional family geometry and end-on rebar groups.
+7. Choose the available dimensions and labels; the command places dimension rows
+   and tiers according to the detected geometry and implemented detailing rules.
 
 ## Current progress and scope
 

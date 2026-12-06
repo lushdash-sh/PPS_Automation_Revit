@@ -14,27 +14,14 @@ namespace StructAutoDetailing
 
             string asm = Assembly.GetExecutingAssembly().Location;
 
-            // 1. COLUMN PANEL - one button for every column view (elevation and section).
-            //    A pop-up lists the dimensions that fit the active view.
-            RibbonPanel columnPanel = application.CreateRibbonPanel(tabName, "Smart Column Dimensioning");
-            AddButton(columnPanel, asm,
-                "cmdSmartColumnDim", "Smart Column\nDimensioning",
+            // ONE button for every element and every view: columns, walls and beams, in elevation, section or plan.
+            // The command analyses the part you pick and builds its pop-up from what it finds, so the old
+            // "Structural Framing Dimensioning" and "Smart Wall Dimensioning" buttons are no longer needed.
+            RibbonPanel panel = application.CreateRibbonPanel(tabName, "Smart Dimensioning");
+            AddButton(panel, asm,
+                "cmdSmartDim", "Smart\nDimensioning",
                 "StructAutoDetailing.ColumnSectionDimensioningCommand",
-                "Dimension a precast column assembly view (elevation or section). Choose the dimensions in the pop-up, then pick the column.");
-
-            // 2. STRUCTURAL FRAMING PANEL (was "Smart Beam Dimensioning")
-            RibbonPanel framingPanel = application.CreateRibbonPanel(tabName, "Structural Framing Dimensioning");
-            AddButton(framingPanel, asm,
-                "cmdSmartBeamDim", "Structural Framing\nDimensioning",
-                "StructAutoDetailing.SmartBeamDimensioningCommand",
-                "Automatically dimension overall length, depth, and embeds of structural framing.");
-
-            // 3. WALL PANEL
-            RibbonPanel wallPanel = application.CreateRibbonPanel(tabName, "Precast Wall");
-            AddButton(wallPanel, asm,
-                "cmdSmartWallDim", "Smart Wall\nDimensioning",
-                "StructAutoDetailing.WallDimensioningCommand",
-                "Automatically dimension overall length and height of walls.");
+                "Dimension any precast column, wall or beam in an elevation or section view. Pick the part, tick the dimensions found in it in the pop-up, and they are placed with labels.");
 
             return Result.Succeeded;
         }
