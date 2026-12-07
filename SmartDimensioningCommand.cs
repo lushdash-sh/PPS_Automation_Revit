@@ -28,8 +28,10 @@ namespace StructAutoDetailing
     /// or plain embeds from the pop-up), rebar is grouped by bar type and by where it sits (corbels / blocks / body),
     /// so there is no "H25" or "CMS" name to type or to get right.
     ///
-    /// Bar and tube centres are dimensioned through small marker lines drawn at each centre
-    /// (invisible when Revit accepts the "&lt;Invisible lines&gt;" style).
+    /// Centres are dimensioned to the element's OWN centre plane (hooks, sleeves, couplers ...) whenever Revit gives
+    /// one that really sits at the centre. Only where there is no such plane (rebar, tubes whose origin is off-centre)
+    /// a small marker line is drawn at the exact centre, and every marker line is hidden in the view afterwards.
+    /// Only bars that stick out of the part (dowel bars) are offered; inner bars are not.
     /// </summary>
     [Transaction(TransactionMode.Manual)]
     public class ColumnSectionDimensioningCommand : IExternalCommand
@@ -43,6 +45,37 @@ namespace StructAutoDetailing
         private const double RowStepMm = 9.0;       // spacing between rows / tiers
         private const double LabelGapMm = 2.0;      // gap between the end of a row and its label
         private const double MarkerHalfLengthMm = 1.5; // half length of the centre marker lines (paper mm)
+
+        // ---- references: only real centre planes / faces, never random planes
+        private const bool UseNativeCentres = true;     // dimension to the family's own centre plane when it sits at the centre
+        private const double NativeCentreTolMm = 3.0;
+        private const double HookNativeTolMm = 120.0;   // a hook's own centre plane may differ this much from the middle of its drawn symbol   // ... "sits at the centre" = within this distance of the measured centre
+        private static readonly bool WhiteOutMarkers = true; // only when '<Invisible lines>' is refused: draw the markers in the background colour (NEVER hide them - Revit drops dimensions to hidden elements)
+        private const bool ListInnerRebar = false;      // false = only bars that stick out of the part (dowel bars) are offered
+        private const double ProjectTolFt = 0.03;       // a bar must stick out by more than ~9 mm to count as a dowel bar
+
+        // ---- more embed types. Names only suggest a default; the pop-up can change the label and what is measured.
+        private const string PicNamePattern = @"(^|[^a-z0-9])pic([^a-z]|$)";            // "STRAIGHT SLEEVE 70 2 PIC"
+        private const string CouplerNamePattern = @"grout|coupler|splice";               // groutec couplers
+        private const string NotchNamePattern = @"notch|rebate";
+        private const string RecessNamePattern = @"recess|pocket|block[\s_-]?out|cut[\s_-]?out|\bopening\b|\bvoid\b";
+        private const string LedgeNamePattern = @"ledge|\bnib\b";
+        private const string CorbelNamePattern = @"corbel";   // "M_Rectangular Corbel", "M_Sloped Corbel": part of the assembly outline
+        private const double CouplerSearchPadFt = 0.5;        // couplers (Bartec Groutec ...) are looked for ~150 mm around the body (other embeds: 30 mm)
+
+        // ---- circle-looking items (couplers, tubes, dowel stubs seen end-on) that no family or bar group covers
+        private static readonly bool CircleFallback = true;       // put a marker on the exact centre of every circle the groups do not cover
+        private const double CircleMinRadiusMm = 4.0;             // smaller circles are not bars / couplers / tubes
+        private const double CircleMaxRadiusMm = 150.0;           // bigger circles are the part itself
+        private const double CircleSameCentreFt = 3.0 / 304.8;    // circles whose centres are closer than ~3 mm are one position (a coupler and its bore)
+        private const double CircleCoveredFt = 1.5 / 304.8;       // a circle this close to the centre a family group measures is already covered
+        private const int CircleScanLimit = 600;                  // most elements looked at
+
+        // ---- notches, steps, cutouts and recesses that are part of the body's own geometry
+        private const bool DetectBodyFeatures = true;
+        private const double FeatureEdgeTolFt = 0.05;   // a face closer than ~15 mm to a side of the body is the side itself
+        private const double MinFeatureFt = 0.1;        // ignore faces smaller than ~30 mm (chamfers, drips, grooves)
+        private const int MaxFeatureFaces = 40;
 
         // Names are used ONLY to suggest a default label / default "measure to" for a detected family type.
         // The pop-up lets you change both, so a different naming convention never hides a dimension.
@@ -90,6 +123,10 @@ namespace StructAutoDetailing
         private readonly List<string> _skipped = new List<string>();
         private readonly List<ElementId> _scope = new List<ElementId>();   // everything created by the dimension being placed
         private readonly HashSet<long> _hookSymbolIds = new HashSet<long>();
+        private readonly List<ElementId> _markerIds = new List<ElementId>();                     // every marker line drawn
+        private readonly Dictionary<string, Reference> _nativeCache = new Dictionary<string, Reference>();
+        private readonly Dictionary<string, bool> _presetCache = new Dictionary<string, bool>();
+        private int _nativeUsed, _markersUsed;
 
         // the part being dimensioned
         private FamilyInstance _column;
@@ -99,6 +136,9 @@ namespace StructAutoDetailing
         private double _rowsBaseY, _tiersBaseX, _rowsLeftX, _rowsRightX;
         private int _hIdx, _vIdx;
         private List<BarSet> _barSets = new List<BarSet>();
+        private bool _corbelGroupH, _corbelGroupV;   // a ticked corbel family row / tier already dimensions the corbel's outer faces / levels
+        private readonly List<EnvBox> _envelope = new List<EnvBox>();   // body + corbels + blocks: a bar is a dowel only when it sticks out of ALL of them
+        private int _memberAxis = -1;                                    // long axis of the part: 0 = view right, 1 = view up, 2 = view direction, -1 = no clear one
 
         // remembered between runs in the same Revit session (keyed by family / bar type name, so it carries over to other models)
         private static ColumnDimChoice _last = new ColumnDimChoice();
@@ -107,6 +147,15 @@ namespace StructAutoDetailing
         private static readonly Regex TubeRegex = new Regex(TubeNamePattern, RegexOptions.IgnoreCase);
         private static readonly Regex SleeveRegex = new Regex(SleeveNamePattern, RegexOptions.IgnoreCase);
         private static readonly Regex HookRegex = new Regex(HookNamePattern, RegexOptions.IgnoreCase);
+        private static readonly Regex PicRegex = new Regex(PicNamePattern, RegexOptions.IgnoreCase);
+        private static readonly Regex CouplerRegex = new Regex(CouplerNamePattern, RegexOptions.IgnoreCase);
+        private static readonly Regex NotchRegex = new Regex(NotchNamePattern, RegexOptions.IgnoreCase);
+        private static readonly Regex RecessRegex = new Regex(RecessNamePattern, RegexOptions.IgnoreCase);
+        private static readonly Regex LedgeRegex = new Regex(LedgeNamePattern, RegexOptions.IgnoreCase);
+        private static readonly Regex CorbelRegex = new Regex(CorbelNamePattern, RegexOptions.IgnoreCase);
+        private static readonly Regex FeatureNameRegex = new Regex(
+            PicNamePattern + "|" + CouplerNamePattern + "|" + NotchNamePattern + "|" + RecessNamePattern + "|" + LedgeNamePattern,
+            RegexOptions.IgnoreCase);
 
         private double Off(double paperMm) => paperMm * _scale / 304.8;
         private XYZ P(double x, double y) => _right * x + _up * y + _dir * _depth;
@@ -130,6 +179,14 @@ namespace StructAutoDetailing
             public string Source;
             public double Z;          // world height (hooks)
             public string Region;     // for rebar points: body / left corbel / right corbel / top block / bottom block
+
+            public bool Projecting;   // rebar: the bar sticks out of the part (a dowel bar)
+            public int Axis;          // 0 = usable in rows and tiers, 1 = rows only (a position along the part), 2 = tiers only (a level)
+            public Reference RefH;    // a face / plane to dimension to in rows (instead of a marker line)
+            public Reference RefV;    // the same for tiers
+            public bool NoNative;     // do not look for the family's centre plane (the point is not its centre)
+            public bool NoNativeV;    // the same for tiers only (e.g. the Y of a "top edge" point; its X is still the centre)
+            public double NativeTolMm; // rows: how far the family's centre plane may lie from this point (0 = the default; a hook's drawn symbol is not symmetrical)
         }
 
         private class SolidInfo
@@ -137,6 +194,22 @@ namespace StructAutoDetailing
             public Solid Solid;
             public double Volume;
             public double MinX = double.MaxValue, MaxX = double.MinValue, MinY = double.MaxValue, MaxY = double.MinValue;
+            public double MinD = double.MaxValue, MaxD = double.MinValue;   // extent along the view direction
+        }
+
+        /// <summary>One solid of the whole assembly (body, corbel, block ...) as a box in view coordinates.</summary>
+        /// <summary>A circle found in the geometry of an element, facing the view (view coordinates, feet).</summary>
+        private class CircleHit
+        {
+            public double X, Y, R;
+            public Element Source;
+        }
+
+        private class EnvBox
+        {
+            public double X0, X1, Y0, Y1;
+            public double D0, D1;          // extent along the view direction (only when HasDepth)
+            public bool HasDepth;
         }
 
         /// <summary>The column body and the projecting solids (corbels / blocks) seen in the view.</summary>
@@ -156,16 +229,18 @@ namespace StructAutoDetailing
             public List<string> ProjectingNames = new List<string>();
             public double ProjMinX = double.MaxValue, ProjMaxX = double.MinValue, ProjMaxY = double.MinValue;
 
+            public bool FamilySides;    // a corbel family (M_Rectangular Corbel ...) reaches past the sides of the body
+
             public bool HasSideProjections =>
                 LeftCorbelOuter != null || RightCorbelOuter != null || OtherLeftFaces.Count > 0 ||
-                ProjectingLeft.Count > 0 || ProjectingRight.Count > 0;
+                ProjectingLeft.Count > 0 || ProjectingRight.Count > 0 || FamilySides;
             public bool HasEndProjections => TopBlockTop != null || BottomBlockBottom != null;
         }
 
-        private enum GroupKind { Sleeve, Hook, Embed, Rebar }
+        private enum GroupKind { Sleeve, Hook, Embed, Rebar, Feature }
 
         /// <summary>What a dimension is measured to. Hooks use the drawn (symbolic) slot, the rest use the geometry.</summary>
-        private enum MeasureTo { Centre = 0, TopEdge = 1, HookSkipTop = 2, HookAll = 3 }
+        private enum MeasureTo { Centre = 0, TopEdge = 1, HookSkipTop = 2, HookAll = 3, EndPlane = 4, Edges = 5 }
 
         /// <summary>
         /// One kind of element found in the selection: all instances of one embed family type, or all end-on bars of
@@ -181,6 +256,13 @@ namespace StructAutoDetailing
             public int Count;
             public int SortRank;
             public int SortNumber = int.MaxValue;
+            public string TypeKey = "";        // family + type: groups of one type that differ only by level share it (and its label)
+            public string LevelKey = "";       // end-on tubes in an elevation: every level of one type shares this key (one tier for all levels)
+            public int LevelNo;                // 1, 2, 3 ... counted from the bottom
+            public bool IsCoupler;             // Bartec Groutec (E) / (L) / (S) and the other rebar couplers
+            public bool IsCorbel;              // a corbel family: always dimensioned to its OUTER faces (both sides), like a ledge
+            public bool IsCircleFallback;      // circles found in the geometry that no family or bar group covers (marker on the exact centre)
+            public bool Precomputed;           // rebar and body features: the points come from the analysis, not from the pop-up
             public List<FamilyInstance> Instances = new List<FamilyInstance>();
             public List<TubeCenter> Points = new List<TubeCenter>();   // rebar: filled by the analysis; families: after the pop-up
 
@@ -190,6 +272,9 @@ namespace StructAutoDetailing
             public MeasureTo Measure = MeasureTo.Centre;
 
             public bool IsHookMode => Measure == MeasureTo.HookSkipTop || Measure == MeasureTo.HookAll;
+
+            /// <summary>Rebar and body features have one fixed way of being measured; the pop-up does not offer a choice.</summary>
+            public bool FixedMeasure => Kind == GroupKind.Rebar || Precomputed || IsCorbel;
         }
 
         private class BarSet
@@ -532,6 +617,11 @@ namespace StructAutoDetailing
             _skipped.Clear();
             _scope.Clear();
             _hookSymbolIds.Clear();
+            _markerIds.Clear();
+            _nativeCache.Clear();
+            _presetCache.Clear();
+            _nativeUsed = 0;
+            _markersUsed = 0;
             _barSets = new List<BarSet>();
 
             _textTypeId = doc.GetDefaultElementTypeId(ElementTypeGroup.TextNoteType);
@@ -589,7 +679,62 @@ namespace StructAutoDetailing
                 catch { }
             }
 
+            AddNearbyFeatures(byId);
+
             return byId.Values.ToList();
+        }
+
+        /// <summary>
+        /// Embeds that belong to the part but are not in its assembly (couplers, PIC sleeves, notch / recess forms ...):
+        /// found by name among the elements visible in this view, inside the bounding box of the body.
+        /// </summary>
+        private void AddNearbyFeatures(Dictionary<long, Element> byId)
+        {
+            try
+            {
+                FamilyInstance body = FindMainColumn(byId.Values.ToList());
+                if (body == null) return;
+                BoundingBoxXYZ bb = body.get_BoundingBox(null);
+                if (bb == null) return;
+
+                double pad = 0.1;
+                Outline outline = new Outline(bb.Min - new XYZ(CouplerSearchPadFt, CouplerSearchPadFt, CouplerSearchPadFt),
+                                              bb.Max + new XYZ(CouplerSearchPadFt, CouplerSearchPadFt, CouplerSearchPadFt));
+
+                // NOT OfClass(typeof(FamilyInstance)): that class filter can leave out subclasses such as rebar couplers.
+                // Every element of the view near the body is looked at; only family instances with a feature name are kept.
+                int added = 0;
+                List<string> couplerNames = new List<string>();
+                foreach (Element e in new FilteredElementCollector(_doc, _view.Id)
+                    .WhereElementIsNotElementType().WherePasses(new BoundingBoxIntersectsFilter(outline)))
+                {
+                    FamilyInstance fi = e as FamilyInstance;
+                    if (fi == null || fi.Symbol == null || byId.ContainsKey(fi.Id.Value)) continue;
+                    string nm = (fi.Symbol.FamilyName ?? "") + " " + (fi.Symbol.Name ?? "");
+                    if (!FeatureNameRegex.IsMatch(nm)) continue;
+
+                    bool coupler = CouplerRegex.IsMatch(nm);
+                    if (!coupler && !BoxesNear(fi.get_BoundingBox(null), bb, pad)) continue;
+
+                    AddMember(fi, byId);
+                    added++;
+                    if (coupler && !couplerNames.Contains(fi.Symbol.Name ?? "")) couplerNames.Add(fi.Symbol.Name ?? "");
+                }
+                if (added > 0)
+                    _diag.AppendLine($"{added} coupler / PIC / notch / recess element(s) next to the body were not in the assembly and were added.");
+                if (couplerNames.Count > 0)
+                    _diag.AppendLine("Couplers found next to the body: " + string.Join(", ", couplerNames) + ".");
+            }
+            catch (Exception ex) { _diag.AppendLine("Search for embeds outside the assembly failed: " + ex.Message); }
+        }
+
+        /// <summary>True when box a lies within pad (feet) of box b, in model coordinates.</summary>
+        private static bool BoxesNear(BoundingBoxXYZ a, BoundingBoxXYZ b, double pad)
+        {
+            if (a == null || b == null) return false;
+            return a.Max.X >= b.Min.X - pad && a.Min.X <= b.Max.X + pad &&
+                   a.Max.Y >= b.Min.Y - pad && a.Min.Y <= b.Max.Y + pad &&
+                   a.Max.Z >= b.Min.Z - pad && a.Min.Z <= b.Max.Z + pad;
         }
 
         private void AddMember(Element e, Dictionary<long, Element> byId)
@@ -635,6 +780,21 @@ namespace StructAutoDetailing
             List<DetectedGroup> list = new List<DetectedGroup>();
             Dictionary<string, DetectedGroup> byKey = new Dictionary<string, DetectedGroup>();
 
+            // what the bar test and the PIC / CMS test measure against (the whole assembly, the long axis of the part)
+            _memberAxis = ComputeMemberAxis();
+            BuildEnvelope(members, parts);
+
+            // ---- PIC sleeves: one row per end plane (sleeves that end on the same plane share it), numbered from the left / bottom.
+            //      A sleeve named for CMS as well is a CMS tube, unless it runs along the part (see IsPicSleeve).
+            List<FamilyInstance> pics = members.OfType<FamilyInstance>()
+                .Where(f => f.Symbol != null && !f.Id.Equals(main.Id) && IsPicSleeve(f))
+                .OrderBy(f => f.Id.Value).ToList();
+            HashSet<long> endOnPics;
+            Dictionary<long, int> picNoOf = NumberPicSleeves(pics, elevation, out endOnPics);
+
+            // ---- end-on tubes (circles) in an elevation: one group per tube type AND level, so each level is its own row
+            Dictionary<long, int> levelNoOf = elevation ? NumberTubeLevels(members, main, picNoOf) : new Dictionary<long, int>();
+
             // ---- embed families
             foreach (Element m in members)
             {
@@ -643,12 +803,39 @@ namespace StructAutoDetailing
 
                 string famName = fi.Symbol.FamilyName ?? "";
                 string typeName = fi.Symbol.Name ?? "";
-                string key = "FAM|" + famName + "|" + typeName;
+                string typeKey = famName + "|" + typeName;
+                string key = "FAM|" + typeKey;
+
+                int picNo;
+                if (!picNoOf.TryGetValue(fi.Id.Value, out picNo)) picNo = 0;
+                if (picNo > 0) key += "|PIC" + picNo;
+
+                int levelNo;
+                if (!levelNoOf.TryGetValue(fi.Id.Value, out levelNo)) levelNo = 0;
+                if (levelNo > 0) key += "|L" + levelNo;
 
                 DetectedGroup g;
                 if (!byKey.TryGetValue(key, out g))
                 {
                     g = NewFamilyGroup(fi, key, famName, typeName, elevation, list.Count(x => x.Kind == GroupKind.Hook));
+                    g.TypeKey = typeKey;
+                    if (picNo > 0)
+                    {
+                        g.Title = "PIC " + picNo + "  -  " + g.Title;
+                        g.Label = "PIC " + picNo;
+                        g.SortNumber = picNo;
+                        if (elevation && endOnPics.Contains(fi.Id.Value))
+                        {
+                            g.LevelNo = picNo;
+                            g.LevelKey = "FAM|" + typeKey + "|PICLEVELS";    // every PIC level of this type shares one height tier
+                        }
+                    }
+                    if (levelNo > 0)
+                    {
+                        g.Title += "  -  level " + levelNo;
+                        g.LevelNo = levelNo;
+                        g.LevelKey = "FAM|" + typeKey + "|LEVELS";           // every level of this type shares one height tier
+                    }
                     byKey[key] = g;
                     list.Add(g);
                 }
@@ -663,29 +850,53 @@ namespace StructAutoDetailing
             {
                 foreach (TubeCenter b in bs.Points) b.Region = RegionOf(parts, b.X, b.Y);
 
-                foreach (string region in new[] { "corbels", "blocks", "body" })
+                foreach (bool dowel in new[] { true, false })
                 {
-                    List<TubeCenter> pts = bs.Points.Where(b => RegionClass(b.Region) == region).ToList();
-                    if (pts.Count == 0) continue;
-
-                    string bar = BarLabel(bs.DiaMm, bs.TypeName);
-                    list.Add(new DetectedGroup
+                    foreach (string region in new[] { "corbels", "blocks", "body" })
                     {
-                        Key = "BAR|" + bs.TypeName + "|" + region,
-                        Kind = GroupKind.Rebar,
-                        Region = region,
-                        TypeName = bs.TypeName,
-                        Count = pts.Count,
-                        Points = pts,
-                        Title = "Rebar " + bs.TypeName + " - " + RegionText(region) + " (" + pts.Count + " end-on)",
-                        Label = region == "body" ? bar + " BARS" : bar + " DOWEL BARS",
-                        SortRank = region == "corbels" ? 3 : region == "blocks" ? 4 : 5
-                    });
+                        List<TubeCenter> pts = bs.Points.Where(b => b.Projecting == dowel && RegionClass(b.Region) == region).ToList();
+                        if (pts.Count == 0) continue;
+
+                        string bar = BarLabel(bs.DiaMm, bs.TypeName);
+                        list.Add(new DetectedGroup
+                        {
+                            Key = "BAR|" + bs.TypeName + "|" + region + (dowel ? "|dowel" : ""),
+                            Kind = GroupKind.Rebar,
+                            Precomputed = true,
+                            Region = region,
+                            TypeName = bs.TypeName,
+                            Count = pts.Count,
+                            Points = pts,
+                            Title = (dowel ? "Dowel bars " : "Rebar ") + bs.TypeName + " - " + RegionText(region) +
+                                    " (" + pts.Count + (dowel ? " projecting)" : " end-on)"),
+                            Label = dowel ? bar + "-DOWEL BAR" : (region == "body" ? bar + " BARS" : bar + " DOWEL BARS"),
+                            SortRank = dowel ? -2 : (region == "corbels" ? 3 : region == "blocks" ? 4 : 5)
+                        });
+                    }
                 }
             }
 
-            list = list.OrderBy(g => g.SortRank).ThenBy(g => g.SortNumber)
+            // ---- notches, steps, cutouts and recesses that are part of the body itself
+            if (DetectBodyFeatures) list.AddRange(BodyFeatureGroups());
+
+            // ---- circles that no family or bar group covers: a marker is drawn on the exact centre of each circle
+            list.AddRange(CircleFallbackGroups(members, main, list));
+
+            list = list.OrderBy(g => g.SortRank).ThenBy(g => g.SortNumber).ThenBy(g => g.LevelNo)
                        .ThenBy(g => g.Title, StringComparer.OrdinalIgnoreCase).ToList();
+
+            // two different sleeve / coupler types must not carry the same label (the levels of ONE type share it: CMS 2, CMS 2 ...)
+            Dictionary<string, string> labelOwner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DetectedGroup g in list)
+            {
+                string lab = g.Label ?? "";
+                string me = string.IsNullOrEmpty(g.TypeKey) ? g.Key : g.TypeKey;
+                string owner;
+                if (!labelOwner.TryGetValue(lab, out owner)) { labelOwner[lab] = me; continue; }
+                if (owner == me) continue;
+                if ((g.Kind == GroupKind.Sleeve || g.IsCoupler) && g.Instances.Count > 0)
+                    g.Label = NameLabel(g.Instances[0]);
+            }
 
             // choices remembered from an earlier run (same family / bar type names)
             foreach (DetectedGroup g in list)
@@ -695,7 +906,7 @@ namespace StructAutoDetailing
                 g.WantH = mem.H;
                 g.WantV = mem.V;
                 if (!string.IsNullOrWhiteSpace(mem.Label)) g.Label = mem.Label;
-                if (g.Kind != GroupKind.Rebar) g.Measure = (MeasureTo)mem.Measure;
+                if (!g.FixedMeasure) g.Measure = (MeasureTo)mem.Measure;
             }
 
             foreach (DetectedGroup g in list)
@@ -710,8 +921,19 @@ namespace StructAutoDetailing
             string both = famName + " " + typeName;
             DetectedGroup g = new DetectedGroup { Key = key, Title = FamilyTitle(famName, typeName) };
 
-            Match cms = TubeRegex.Match(both);
-            if (cms.Success)
+            // the TYPE name tells "CMS1" and "CMS2" apart, so it is tried before the family name
+            Match cms = TubeRegex.Match(typeName);
+            if (!cms.Success) cms = TubeRegex.Match(famName);
+
+            if (IsPicSleeve(fi))
+            {
+                // PIC sleeve: dimensioned to the end plane that lies inside the part (BuildGroups numbers and labels it)
+                g.Kind = GroupKind.Sleeve;
+                g.SortRank = -1;
+                g.Measure = MeasureTo.EndPlane;
+                g.Label = "PIC";
+            }
+            else if (cms.Success)
             {
                 int n;
                 int.TryParse(cms.Groups[1].Value, out n);
@@ -728,6 +950,44 @@ namespace StructAutoDetailing
                 g.Measure = MeasureTo.HookSkipTop;
                 g.Label = hooksSoFar == 0 ? "L1" : NameLabel(fi);
             }
+            else if (CouplerRegex.IsMatch(both))
+            {
+                g.Kind = GroupKind.Embed;
+                g.IsCoupler = true;
+                g.SortRank = 2;
+                g.Measure = MeasureTo.Centre;
+                g.Label = both.IndexOf("groutec", StringComparison.OrdinalIgnoreCase) >= 0 ? "GROUTEC COUPLER" : "COUPLER";
+            }
+            else if (NotchRegex.IsMatch(both))
+            {
+                g.Kind = GroupKind.Embed;
+                g.SortRank = 6;
+                g.Measure = MeasureTo.Edges;
+                g.Label = "NOTCH";
+            }
+            else if (RecessRegex.IsMatch(both))
+            {
+                g.Kind = GroupKind.Embed;
+                g.SortRank = 7;
+                g.Measure = MeasureTo.Edges;
+                g.Label = Regex.IsMatch(both, "recess|pocket", RegexOptions.IgnoreCase) ? "RECESS" : "CUTOUT";
+            }
+            else if (LedgeRegex.IsMatch(both))
+            {
+                g.Kind = GroupKind.Embed;
+                g.SortRank = 6;
+                g.Measure = MeasureTo.Edges;
+                g.Label = "LEDGE";
+            }
+            else if (CorbelRegex.IsMatch(both))
+            {
+                // a corbel is dimensioned to its OUTER faces on both sides (and its top / bottom), never to its centre
+                g.Kind = GroupKind.Embed;
+                g.SortRank = 6;
+                g.Measure = MeasureTo.Edges;
+                g.Label = "CORBEL";
+                g.IsCorbel = true;
+            }
             else if (SleeveRegex.IsMatch(both))
             {
                 g.Kind = GroupKind.Sleeve;
@@ -742,6 +1002,128 @@ namespace StructAutoDetailing
                 g.Measure = MeasureTo.Centre;
                 g.Label = NameLabel(fi);
             }
+            return g;
+        }
+
+        private class FeatFace
+        {
+            public Reference Ref;
+            public bool OnX;            // true: a face standing across the row direction (a position along the part); false: a level
+            public int Sign;            // +1 / -1: which way the face looks
+            public double Pos, Lo, Hi;  // position along its axis; its extent along the other axis
+        }
+
+        private static double OverlapFt(FeatFace a, FeatFace b)
+        {
+            return Math.Min(a.Hi, b.Hi) - Math.Max(a.Lo, b.Lo);
+        }
+
+        /// <summary>
+        /// Notches, steps, cutouts and recesses that are part of the body's own geometry: every flat face inside the
+        /// body that stands square to the view (not the body's four sides). Two faces that look at each other form an
+        /// opening (cutout / recess); a face on its own is a notch or a step. They are dimensioned to the faces themselves.
+        /// </summary>
+        private List<DetectedGroup> BodyFeatureGroups()
+        {
+            List<DetectedGroup> result = new List<DetectedGroup>();
+            if (_parts == null || _parts.Body == null) return result;
+
+            List<FeatFace> faces = new List<FeatFace>();
+            try
+            {
+                foreach (Face f in _parts.Body.Solid.Faces)
+                {
+                    PlanarFace pf = f as PlanarFace;
+                    if (pf == null || pf.Reference == null) continue;
+                    double nr = pf.FaceNormal.DotProduct(_right), nu = pf.FaceNormal.DotProduct(_up);
+                    bool onX = Math.Abs(nr) >= 0.98, onY = Math.Abs(nu) >= 0.98;
+                    if (!onX && !onY) continue;
+
+                    double xLo = double.MaxValue, xHi = double.MinValue, yLo = double.MaxValue, yHi = double.MinValue;
+                    foreach (CurveLoop loop in pf.GetEdgesAsCurveLoops())
+                        foreach (Curve c in loop)
+                            foreach (XYZ q in c.Tessellate())
+                            {
+                                double qx = q.DotProduct(_right), qy = q.DotProduct(_up);
+                                if (qx < xLo) xLo = qx;
+                                if (qx > xHi) xHi = qx;
+                                if (qy < yLo) yLo = qy;
+                                if (qy > yHi) yHi = qy;
+                            }
+                    if (xLo > xHi || yLo > yHi) continue;
+
+                    if (onX)
+                    {
+                        double x = pf.Origin.DotProduct(_right);
+                        if (x <= _leftX + FeatureEdgeTolFt || x >= _rightX - FeatureEdgeTolFt) continue;   // the side itself
+                        if (yHi - yLo < MinFeatureFt) continue;
+                        faces.Add(new FeatFace { Ref = pf.Reference, OnX = true, Sign = nr > 0 ? 1 : -1, Pos = x, Lo = yLo, Hi = yHi });
+                    }
+                    else
+                    {
+                        double y = pf.Origin.DotProduct(_up);
+                        if (y <= _bottomY + FeatureEdgeTolFt || y >= _topY - FeatureEdgeTolFt) continue;
+                        if (xHi - xLo < MinFeatureFt) continue;
+                        faces.Add(new FeatFace { Ref = pf.Reference, OnX = false, Sign = nu > 0 ? 1 : -1, Pos = y, Lo = xLo, Hi = xHi });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _diag.AppendLine("Notches / openings could not be read from the body: " + ex.Message);
+                return result;
+            }
+
+            List<FeatFace> openings = new List<FeatFace>();
+            List<FeatFace> steps = new List<FeatFace>();
+            foreach (bool onX in new[] { true, false })
+            {
+                List<FeatFace> ax = faces.Where(f => f.OnX == onX).OrderBy(f => f.Pos).ToList();
+                HashSet<FeatFace> used = new HashSet<FeatFace>();
+                foreach (FeatFace a in ax)
+                {
+                    if (a.Sign != 1 || used.Contains(a)) continue;     // the near side of an opening looks into it
+                    FeatFace mate = ax.FirstOrDefault(m => m.Sign == -1 && !used.Contains(m) && m.Pos - a.Pos > MinFeatureFt &&
+                        OverlapFt(a, m) >= 0.5 * Math.Min(a.Hi - a.Lo, m.Hi - m.Lo));
+                    if (mate == null) continue;
+                    used.Add(a);
+                    used.Add(mate);
+                    openings.Add(a);
+                    openings.Add(mate);
+                }
+                foreach (FeatFace a in ax)
+                    if (!used.Contains(a)) steps.Add(a);
+            }
+
+            if (steps.Count > 0) result.Add(MakeFeatureGroup("FEAT|notch", "Notches / steps", "NOTCH", 6, steps));
+            if (openings.Count > 0) result.Add(MakeFeatureGroup("FEAT|cutout", "Cutouts / recesses", "CUTOUT", 7, openings));
+            return result;
+        }
+
+        private DetectedGroup MakeFeatureGroup(string key, string title, string label, int rank, List<FeatFace> faces)
+        {
+            DetectedGroup g = new DetectedGroup
+            {
+                Key = key,
+                Kind = GroupKind.Feature,
+                Precomputed = true,
+                Label = label,
+                SortRank = rank,
+                Title = title + " (" + faces.Count + (faces.Count == 1 ? " face)" : " faces)")
+            };
+
+            foreach (FeatFace f in faces.Take(MaxFeatureFaces))
+            {
+                TubeCenter tc = new TubeCenter { Axis = f.OnX ? 1 : 2, NoNative = true, Source = key == "FEAT|notch" ? "notch face" : "opening face" };
+                if (f.OnX) { tc.X = f.Pos; tc.Y = (f.Lo + f.Hi) / 2.0; tc.RefH = f.Ref; }
+                else { tc.X = (f.Lo + f.Hi) / 2.0; tc.Y = f.Pos; tc.RefV = f.Ref; }
+                g.Points.Add(tc);
+            }
+            g.Count = g.Points.Count;
+
+            string list = string.Join("  ", g.Points.Select(c => c.Axis == 1
+                ? $"x {(c.X - _leftX) * 304.8:0}" : $"y {(_topY - c.Y) * 304.8:0}"));
+            _diag.AppendLine($"{g.Title}: mm from the left face (x) / top face (y): {list}");
             return g;
         }
 
@@ -954,10 +1336,12 @@ namespace StructAutoDetailing
             foreach (string n in p.ProjectingNames) proj.Add(n);
             sb.Append("\nProjections: " + (proj.Count > 0 ? string.Join(", ", proj) : "none"));
 
-            List<DetectedGroup> fam = groups.Where(g => g.Kind != GroupKind.Rebar).ToList();
+            List<DetectedGroup> fam = groups.Where(g => g.Kind != GroupKind.Rebar && g.Kind != GroupKind.Feature).ToList();
             List<DetectedGroup> bars = groups.Where(g => g.Kind == GroupKind.Rebar).ToList();
+            List<DetectedGroup> feats = groups.Where(g => g.Kind == GroupKind.Feature).ToList();
             sb.Append($"\nFound: {fam.Count} embed type(s) / {fam.Sum(g => g.Count)} instance(s)   |   " +
-                      $"{bars.Select(g => g.TypeName).Distinct().Count()} rebar type(s) / {bars.Sum(g => g.Count)} end-on bar position(s)");
+                      $"{bars.Select(g => g.TypeName).Distinct().Count()} rebar type(s) / {bars.Sum(g => g.Count)} bar position(s)" +
+                      (feats.Count > 0 ? $"   |   {feats.Sum(g => g.Count)} notch / step / opening face(s)" : ""));
             return sb.ToString();
         }
 
@@ -983,7 +1367,7 @@ namespace StructAutoDetailing
         /// </summary>
         private void ComputeGroupPoints(DetectedGroup g, ColumnDimChoice choice)
         {
-            if (g.Kind == GroupKind.Rebar) return;
+            if (g.Kind == GroupKind.Rebar || g.Precomputed) return;
 
             bool elevation = choice.IsElevation;
             g.Points = new List<TubeCenter>();
@@ -1005,12 +1389,15 @@ namespace StructAutoDetailing
             {
                 foreach (FamilyInstance fi in g.Instances)
                 {
+                    if (g.Measure == MeasureTo.Edges) { AddEdgePoints(g, fi); continue; }
+                    if (g.Measure == MeasureTo.EndPlane && AddEndPlanePoint(g, fi)) continue;
+
                     double cx, cy;
                     string src;
                     bool got = TryGetCenter(fi, out cx, out cy, out src);
 
                     double mn, mx;
-                    if (g.Measure == MeasureTo.TopEdge && TryGetExtents(fi, _up, out mn, out mx))
+                    if (g.Measure == MeasureTo.TopEdge && !IsEndOnTube(fi) && TryGetExtents(fi, _up, out mn, out mx))
                     {
                         if (!got) cx = _colMidX;
                         cy = mx;
@@ -1023,7 +1410,7 @@ namespace StructAutoDetailing
                         _diag.AppendLine($"{g.Title}: no centre could be found for element id {fi.Id.Value}.");
                         continue;
                     }
-                    g.Points.Add(new TubeCenter { Tube = fi, X = cx, Y = cy, Source = src });
+                    g.Points.Add(new TubeCenter { Tube = fi, X = cx, Y = cy, Source = src, NoNativeV = src == "top edge" });
                 }
 
                 if (!elevation && !string.IsNullOrEmpty(choice.SnapBarType) && g.Measure == MeasureTo.Centre)
@@ -1056,12 +1443,274 @@ namespace StructAutoDetailing
                 if (nearest != null && nd <= tol)
                 {
                     tc.X = nearest.X; tc.Y = nearest.Y; tc.Source = "rebar near tube";
+                    tc.NoNative = true;    // the point is the bar's centre now, not the tube's
                     matched++;
                 }
             }
             _diag.AppendLine($"{g.Title}: {matched} of {g.Points.Count} point(s) measured to a '{barType}' bar within {BarMatchToleranceMm:0} mm (the rest use their own centre).");
         }
 
+
+        /// <summary>
+        /// Notch / recess / cutout / ledge families: both sides of the element along the row (and its top and bottom
+        /// along the tier), taken from the element's own faces.
+        /// </summary>
+        private void AddEdgePoints(DetectedGroup g, FamilyInstance fi)
+        {
+            double x0, x1, y0, y1;
+            if (!TryGetViewExtents(fi, out x0, out x1, out y0, out y1))
+            {
+                _diag.AppendLine($"{g.Title}: no extents could be read for element id {fi.Id.Value}.");
+                return;
+            }
+            double midX = (x0 + x1) / 2.0, midY = (y0 + y1) / 2.0;
+
+            Reference xMinRef, xMaxRef, yMinRef, yMaxRef;
+            double xMinPos, xMaxPos, yMinPos, yMaxPos;
+            ExtremeFaces(fi, _right, out xMinRef, out xMinPos, out xMaxRef, out xMaxPos);
+            ExtremeFaces(fi, _up, out yMinRef, out yMinPos, out yMaxRef, out yMaxPos);
+
+            double ex0 = xMinRef != null ? xMinPos : x0, ex1 = xMaxRef != null ? xMaxPos : x1;
+            double ey0 = yMinRef != null ? yMinPos : y0, ey1 = yMaxRef != null ? yMaxPos : y1;
+
+            // a side that lies on the part's own side adds nothing: the row already measures to it
+            if (Math.Abs(ex0 - _leftX) > SamePositionFt && Math.Abs(ex0 - _rightX) > SamePositionFt)
+                g.Points.Add(new TubeCenter { Tube = fi, Axis = 1, X = ex0, Y = midY, RefH = xMinRef, NoNative = true, Source = "edge" });
+            if (Math.Abs(ex1 - _leftX) > SamePositionFt && Math.Abs(ex1 - _rightX) > SamePositionFt)
+                g.Points.Add(new TubeCenter { Tube = fi, Axis = 1, X = ex1, Y = midY, RefH = xMaxRef, NoNative = true, Source = "edge" });
+            if (Math.Abs(ey0 - _bottomY) > SamePositionFt && Math.Abs(ey0 - _topY) > SamePositionFt)
+                g.Points.Add(new TubeCenter { Tube = fi, Axis = 2, X = midX, Y = ey0, RefV = yMinRef, NoNative = true, Source = "edge" });
+            if (Math.Abs(ey1 - _bottomY) > SamePositionFt && Math.Abs(ey1 - _topY) > SamePositionFt)
+                g.Points.Add(new TubeCenter { Tube = fi, Axis = 2, X = midX, Y = ey1, RefV = yMaxRef, NoNative = true, Source = "edge" });
+        }
+
+        /// <summary>
+        /// PIC sleeve lying across the part: the point is the sleeve's END PLANE on the inner side (the end that does not
+        /// touch the part's own side), and its centre on the other axis. Returns false when the sleeve is end-on / squat.
+        /// </summary>
+        private bool AddEndPlanePoint(DetectedGroup g, FamilyInstance fi)
+        {
+            TubeCenter tc;
+            bool alongX;
+            if (!TryEndPlane(fi, out tc, out alongX)) return false;
+            g.Points.Add(tc);
+            return true;
+        }
+
+        private bool TryEndPlane(FamilyInstance fi, out TubeCenter tc, out bool alongX)
+        {
+            tc = null;
+            alongX = false;
+            double x0, x1, y0, y1;
+            if (!TryGetViewExtents(fi, out x0, out x1, out y0, out y1)) return false;
+
+            double w = x1 - x0, h = y1 - y0;
+            alongX = w >= 1.5 * h && w > 0.3;
+            bool alongY = h >= 1.5 * w && h > 0.3;
+            if (!alongX && !alongY) return false;
+
+            Reference minRef, maxRef;
+            double minPos, maxPos;
+            ExtremeFaces(fi, alongX ? _right : _up, out minRef, out minPos, out maxRef, out maxPos);
+
+            double lo = alongX ? x0 : y0, hi = alongX ? x1 : y1;
+            double a0 = alongX ? _leftX : _bottomY, a1 = alongX ? _rightX : _topY;
+            bool innerIsMax = (lo - a0) <= (a1 - hi);      // it starts at the near side of the part: its far end is the inner end
+            double pos = innerIsMax ? (maxRef != null ? maxPos : hi) : (minRef != null ? minPos : lo);
+            Reference endRef = innerIsMax ? maxRef : minRef;
+
+            double cx, cy;
+            string src;
+            if (!TryGetCenter(fi, out cx, out cy, out src)) { cx = (x0 + x1) / 2.0; cy = (y0 + y1) / 2.0; }
+
+            tc = new TubeCenter { Tube = fi, Source = "end plane" };
+            if (alongX) { tc.X = pos; tc.Y = cy; tc.RefH = endRef; }
+            else { tc.X = cx; tc.Y = pos; tc.RefV = endRef; }
+            return true;
+        }
+
+        /// <summary>
+        /// PIC sleeves that end on the same plane share one row (PIC 1, PIC 2 ... counted from the left / bottom), the way
+        /// a drawing shows them: one dimension per end plane, not one per sleeve. Sleeves seen end-on (circles) share a row
+        /// per LEVEL in an elevation, and form one grid in a section; they are returned in endOn.
+        /// </summary>
+        private Dictionary<long, int> NumberPicSleeves(List<FamilyInstance> pics, bool elevation, out HashSet<long> endOn)
+        {
+            endOn = new HashSet<long>();
+            List<Tuple<FamilyInstance, int, double, double>> items = new List<Tuple<FamilyInstance, int, double, double>>();
+            foreach (FamilyInstance fi in pics)
+            {
+                TubeCenter tc;
+                bool alongX;
+                double cx, cy;
+                string src;
+                if (TryEndPlane(fi, out tc, out alongX))
+                    items.Add(Tuple.Create(fi, alongX ? 0 : 1, alongX ? tc.X : tc.Y, 0.0));
+                else if (TryGetCenter(fi, out cx, out cy, out src))
+                {
+                    endOn.Add(fi.Id.Value);                           // seen end-on: one row per level (elevation) / one grid (section)
+                    items.Add(Tuple.Create(fi, 2, 0.0, elevation ? cy : 0.0));
+                }
+                else
+                    items.Add(Tuple.Create(fi, 3, (double)fi.Id.Value, 0.0));
+            }
+
+            Dictionary<long, int> map = new Dictionary<long, int>();
+            int no = 0;
+            Tuple<FamilyInstance, int, double, double> first = null;
+            foreach (var it in items.OrderBy(i => i.Item2).ThenBy(i => i.Item3).ThenBy(i => i.Item4))
+            {
+                bool same = first != null && first.Item2 == it.Item2 &&
+                            Math.Abs(first.Item3 - it.Item3) <= SamePositionFt &&
+                            (it.Item2 != 2 || Math.Abs(first.Item4 - it.Item4) <= ClusterTolFt);
+                if (!same) { no++; first = it; }
+                map[it.Item1.Id.Value] = no;
+            }
+            return map;
+        }
+
+        /// <summary>
+        /// A PIC sleeve is a family named PIC. A sleeve whose name also says CMS ("CMS 2 ... PIC") is a CMS tube - the CMS
+        /// test goes first - unless it actually runs along the part (a PIC sleeve in the end of a beam).
+        /// </summary>
+        private bool IsPicSleeve(FamilyInstance fi)
+        {
+            if (fi == null || fi.Symbol == null) return false;
+            string fam = fi.Symbol.FamilyName ?? "";
+            string typ = fi.Symbol.Name ?? "";
+            if (!PicRegex.IsMatch(fam + " " + typ)) return false;
+            if (!TubeRegex.IsMatch(typ) && !TubeRegex.IsMatch(fam)) return true;
+            return RunsAlongMember(fi);
+        }
+
+        /// <summary>The axis (0 = view right, 1 = view up, 2 = view direction) that is clearly the longest of the three; -1 when none is.</summary>
+        private static int LongAxis(double a, double b, double c, double ratio)
+        {
+            double[] v = { a, b, c };
+            int best = 0;
+            for (int i = 1; i < 3; i++)
+                if (v[i] > v[best]) best = i;
+            for (int i = 0; i < 3; i++)
+                if (i != best && v[best] < ratio * v[i]) return -1;
+            return v[best] > 0 ? best : -1;
+        }
+
+        /// <summary>The long axis of the part: the height of a column, the length of a beam.</summary>
+        private int ComputeMemberAxis()
+        {
+            double ex = _rightX - _leftX, ey = _topY - _bottomY, ed = 0;
+            double d0, d1;
+            if (_parts != null && _parts.Body != null && _parts.Body.MinD <= _parts.Body.MaxD)
+                ed = _parts.Body.MaxD - _parts.Body.MinD;
+            else if (_column != null && TryGetExtents(_column, _dir, out d0, out d1))
+                ed = d1 - d0;
+            return LongAxis(ex, ey, ed, 1.5);
+        }
+
+        /// <summary>True when the family lies lengthwise along the long axis of the part (a sleeve running along a beam / up a column).</summary>
+        private bool RunsAlongMember(FamilyInstance fi)
+        {
+            if (_memberAxis < 0) return false;
+            double x0, x1, y0, y1;
+            if (!TryGetViewExtents(fi, out x0, out x1, out y0, out y1)) return false;
+            double d0, d1, ed = 0;
+            if (TryGetExtents(fi, _dir, out d0, out d1)) ed = d1 - d0;
+            return LongAxis(x1 - x0, y1 - y0, ed, 1.5) == _memberAxis;
+        }
+
+        /// <summary>A tube seen end-on: neither wide nor tall in the view (a circle), the opposite of TryEndPlane.</summary>
+        private bool IsEndOnTube(FamilyInstance fi)
+        {
+            double x0, x1, y0, y1;
+            if (!TryGetViewExtents(fi, out x0, out x1, out y0, out y1)) return false;
+            double w = x1 - x0, h = y1 - y0;
+            bool alongX = w >= 1.5 * h && w > 0.3;
+            bool alongY = h >= 1.5 * w && h > 0.3;
+            return !alongX && !alongY;
+        }
+
+        /// <summary>
+        /// Elevation views: tubes seen end-on (the circles of CMS 2) are split by tube type and level, 1, 2, 3 ... from the
+        /// bottom, so each level becomes its own row. A type that has only one level is left alone.
+        /// </summary>
+        private Dictionary<long, int> NumberTubeLevels(List<Element> members, FamilyInstance main, Dictionary<long, int> picNoOf)
+        {
+            Dictionary<long, int> map = new Dictionary<long, int>();
+            Dictionary<string, bool> sleeveType = new Dictionary<string, bool>();
+            Dictionary<string, List<Tuple<FamilyInstance, double>>> byType = new Dictionary<string, List<Tuple<FamilyInstance, double>>>();
+
+            foreach (FamilyInstance fi in members.OfType<FamilyInstance>().OrderBy(f => f.Id.Value))
+            {
+                if (fi.Symbol == null || fi.Id.Equals(main.Id) || picNoOf.ContainsKey(fi.Id.Value)) continue;
+                string fam = fi.Symbol.FamilyName ?? "";
+                string typ = fi.Symbol.Name ?? "";
+                string typeKey = fam + "|" + typ;
+
+                bool isSleeve;
+                if (!sleeveType.TryGetValue(typeKey, out isSleeve))
+                {
+                    isSleeve = NewFamilyGroup(fi, "FAM|" + typeKey, fam, typ, true, 0).Kind == GroupKind.Sleeve;
+                    sleeveType[typeKey] = isSleeve;
+                }
+                if (!isSleeve || !IsEndOnTube(fi)) continue;
+
+                double cx, cy;
+                string src;
+                if (!TryGetCenter(fi, out cx, out cy, out src)) continue;
+
+                List<Tuple<FamilyInstance, double>> list;
+                if (!byType.TryGetValue(typeKey, out list))
+                {
+                    list = new List<Tuple<FamilyInstance, double>>();
+                    byType[typeKey] = list;
+                }
+                list.Add(Tuple.Create(fi, cy));
+            }
+
+            foreach (KeyValuePair<string, List<Tuple<FamilyInstance, double>>> kv in byType)
+            {
+                Dictionary<long, int> levelOf = new Dictionary<long, int>();
+                int level = 0;
+                double start = 0;
+                foreach (Tuple<FamilyInstance, double> t in kv.Value.OrderBy(x => x.Item2))
+                {
+                    if (level == 0 || t.Item2 - start > ClusterTolFt) { level++; start = t.Item2; }
+                    levelOf[t.Item1.Id.Value] = level;
+                }
+                if (level < 2) continue;
+                foreach (KeyValuePair<long, int> lv in levelOf) map[lv.Key] = lv.Value;
+                _diag.AppendLine($"End-on tubes '{kv.Key.Replace("|", " : ")}': {kv.Value.Count} circle(s) on {level} level(s) - one row per level.");
+            }
+            return map;
+        }
+
+        /// <summary>The faces at both ends of an element along an axis (the face looking -axis at the low end, +axis at the high end).</summary>
+        private void ExtremeFaces(FamilyInstance fi, XYZ axis, out Reference minRef, out double minPos,
+            out Reference maxRef, out double maxPos)
+        {
+            minRef = maxRef = null;
+            minPos = double.MaxValue;
+            maxPos = double.MinValue;
+            try
+            {
+                Options opts = new Options { ComputeReferences = true, View = _view, IncludeNonVisibleObjects = true };
+                GeometryElement ge = fi.get_Geometry(opts);
+                foreach (Solid s in GetSolids(ge))
+                {
+                    foreach (Face f in s.Faces)
+                    {
+                        PlanarFace pf = f as PlanarFace;
+                        if (pf == null || pf.Reference == null) continue;
+                        double n = pf.FaceNormal.DotProduct(axis);
+                        if (Math.Abs(n) < 0.98) continue;
+                        double pos = pf.Origin.DotProduct(axis);
+                        if (n < 0 && pos < minPos) { minPos = pos; minRef = pf.Reference; }
+                        if (n > 0 && pos > maxPos) { maxPos = pos; maxRef = pf.Reference; }
+                    }
+                }
+            }
+            catch { }
+        }
 
         // =====================================================================
         //  Row / tier placement helpers
@@ -1197,6 +1846,141 @@ namespace StructAutoDetailing
             List<Reference> refs = MakeMarkerRefs(new List<TubeCenter> { new TubeCenter { X = midX, Y = midY } }, true);
             how = "marker line";
             return refs.Count > 0 ? refs[0] : null;
+        }
+
+        // =====================================================================
+        //  The element's own centre plane
+        // =====================================================================
+
+        /// <summary>The reference to dimension a point to: a preset face / plane, else the family's own centre plane, else null (marker line).</summary>
+        private Reference NativeRefFor(TubeCenter c, bool forRow)
+        {
+            Reference preset = forRow ? c.RefH : c.RefV;
+            if (preset != null) return PresetUsable(preset, forRow, forRow ? c.X : c.Y) ? preset : null;   // null -> a marker at the exact position
+            if (!UseNativeCentres || c.Tube == null || c.NoNative || (!forRow && c.NoNativeV)) return null;
+            return NativeCentreRef(c.Tube, forRow ? _right : _up, forRow ? c.X : c.Y, forRow ? c.NativeTolMm : 0.0);
+        }
+
+        /// <summary>
+        /// A face / plane picked from an element's geometry (a notch face, a sleeve's end plane ...) is only used when
+        /// a trial dimension from the part's own face reads the expected distance. Some faces cannot be dimensioned in a
+        /// view (e.g. the end face of a sleeve); the point then gets a marker line at the exact position instead.
+        /// </summary>
+        private bool PresetUsable(Reference r, bool forRow, double pos)
+        {
+            FaceInfo anchor = forRow ? _fLeft : _fBottom;
+            double anchorPos = forRow ? _leftX : _bottomY;
+            double expected = Math.Abs(pos - anchorPos);
+            if (anchor == null || anchor.Ref == null || expected < MinSegmentFt) return true;   // cannot be tested: trust it
+
+            string key = null;
+            try { key = r.ConvertToStableRepresentation(_doc) + "|" + (forRow ? "x" : "y") + "|" + Math.Round(pos * 304.8).ToString("0"); }
+            catch { }
+            bool ok;
+            if (key != null && _presetCache.TryGetValue(key, out ok)) return ok;
+
+            Line line = forRow
+                ? Line.CreateBound(P(_leftX, _topY + Off(RowFirstMm)), P(_rightX, _topY + Off(RowFirstMm)))
+                : Line.CreateBound(P(_leftX - Off(RowFirstMm), _bottomY), P(_leftX - Off(RowFirstMm), _topY));
+            ReferenceArray arr = new ReferenceArray();
+            arr.Append(anchor.Ref);
+            arr.Append(r);
+            List<double> segs;
+            ok = TryDimensionSegments(arr, line, out segs) && segs.Count == 1 &&
+                 Math.Abs(segs[0] - expected) <= NativeCentreTolMm / 304.8;
+            if (key != null) _presetCache[key] = ok;
+            if (!ok) _diag.AppendLine($"A face / plane at {(forRow ? "x" : "y")} = {Math.Round(pos * 304.8):0} mm cannot be dimensioned in this view - a marker line is used there.");
+            return ok;
+        }
+
+        private Reference NativeCentreRef(FamilyInstance fi, XYZ axis, double expectedPos, double tolMm)
+        {
+            bool alongX = Math.Abs(axis.DotProduct(_right)) > 0.5;
+            string key = fi.Id.Value + "|" + (alongX ? "x" : "y") + "|" + Math.Round(expectedPos * 304.8).ToString("0") + "|" + tolMm.ToString("0");
+            Reference cached;
+            if (_nativeCache.TryGetValue(key, out cached)) return cached;
+
+            Reference found = null;
+            try { found = FindNativeCentre(fi, axis, expectedPos, tolMm); }
+            catch (Exception ex) { _diag.AppendLine($"Centre plane of element {fi.Id.Value}: {ex.Message}"); }
+            _nativeCache[key] = found;
+            return found;
+        }
+
+        /// <summary>
+        /// The family's Center (Left/Right), Center (Front/Back) or Center (Elevation) plane - whichever stands square
+        /// to the measuring direction - accepted only when a trial dimension from the part's own face shows that it
+        /// really lies at the measured centre. An off-centre plane is never used.
+        /// </summary>
+        private Reference FindNativeCentre(FamilyInstance fi, XYZ axis, double expectedPos, double tolMm)
+        {
+            bool alongX = Math.Abs(axis.DotProduct(_right)) > 0.5;
+            FaceInfo anchor = alongX ? _fLeft : _fBottom;
+            double anchorPos = alongX ? _leftX : _bottomY;
+            double expected = Math.Abs(expectedPos - anchorPos);
+            if (anchor == null || anchor.Ref == null || expected < MinSegmentFt) return null;
+
+            XYZ hand = fi.HandOrientation, facing = fi.FacingOrientation;
+            XYZ elev = hand.CrossProduct(facing);
+            List<FamilyInstanceReferenceType> types = new List<FamilyInstanceReferenceType>();
+            if (Math.Abs(hand.DotProduct(axis)) >= 0.95) types.Add(FamilyInstanceReferenceType.CenterLeftRight);
+            if (Math.Abs(facing.DotProduct(axis)) >= 0.95) types.Add(FamilyInstanceReferenceType.CenterFrontBack);
+            if (Math.Abs(elev.DotProduct(axis)) >= 0.95) types.Add(FamilyInstanceReferenceType.CenterElevation);
+            if (types.Count == 0) return null;
+
+            Line line = alongX
+                ? Line.CreateBound(P(_leftX, _topY + Off(RowFirstMm)), P(_rightX, _topY + Off(RowFirstMm)))
+                : Line.CreateBound(P(_leftX - Off(RowFirstMm), _bottomY), P(_leftX - Off(RowFirstMm), _topY));
+            double tol = (tolMm > 0 ? tolMm : NativeCentreTolMm) / 304.8;
+
+            foreach (FamilyInstanceReferenceType rt in types)
+            {
+                IList<Reference> list = null;
+                try { list = fi.GetReferences(rt); } catch { }
+                if (list == null) continue;
+
+                int tried = 0;
+                foreach (Reference r in list)
+                {
+                    if (tried++ >= 2) break;
+                    ReferenceArray arr = new ReferenceArray();
+                    arr.Append(anchor.Ref);
+                    arr.Append(r);
+                    List<double> segs;
+                    if (TryDimensionSegments(arr, line, out segs) && segs.Count == 1 && Math.Abs(segs[0] - expected) <= tol)
+                        return r;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Marker lines are only drawn where an element has no centre plane. They must stay IN the view: Revit does not
+        /// draw the segments of a dimension whose reference is a hidden element (the value and the dimension line vanish
+        /// and only the text label is left). With '<Invisible lines>' nothing is needed. Only when that style was
+        /// refused are the markers drawn in the background colour at the thinnest weight - still in the view.
+        /// </summary>
+        private void ConcealMarkers()
+        {
+            _diag.AppendLine($"References: {_nativeUsed} to the elements' own centre planes / faces, {_markersUsed} to marker lines.");
+            if (_markerIds.Count == 0) return;
+            if (_markerStyle != null)
+            {
+                _diag.AppendLine($"Marker lines ({_markerIds.Count}) use '<Invisible lines>' and stay in the view so that the dimensions to them are drawn.");
+                return;
+            }
+            if (!WhiteOutMarkers) return;
+
+            OverrideGraphicSettings ogs = new OverrideGraphicSettings();
+            ogs.SetProjectionLineColor(new Color(255, 255, 255));
+            ogs.SetProjectionLineWeight(1);
+            int n = 0;
+            foreach (ElementId id in _markerIds)
+            {
+                try { _view.SetElementOverrides(id, ogs); n++; }
+                catch { }
+            }
+            _diag.AppendLine($"Marker lines drawn in the background colour (they stay in the view so that the dimensions to them are drawn): {n}.");
         }
 
         // =====================================================================
@@ -1364,13 +2148,13 @@ namespace StructAutoDetailing
         /// <summary>Positions along X (for horizontal rows). Within a group, the top-most bar wins.</summary>
         private static List<TubeCenter> HPos(List<TubeCenter> list)
         {
-            return ClusterBy(list, c => c.X, c => -c.Y);
+            return ClusterBy(list.Where(c => c.Axis != 2).ToList(), c => c.X, c => -c.Y);
         }
 
         /// <summary>Positions along Y (for vertical tiers). Within a group, the left-most bar wins.</summary>
         private static List<TubeCenter> VPos(List<TubeCenter> list)
         {
-            return ClusterBy(list, c => c.Y, c => c.X);
+            return ClusterBy(list.Where(c => c.Axis != 1).ToList(), c => c.Y, c => c.X);
         }
 
         private static List<TubeCenter> DistinctBy(List<TubeCenter> list, Func<TubeCenter, double> key)
@@ -1396,6 +2180,7 @@ namespace StructAutoDetailing
                 : Line.CreateBound(P(x - half, y), P(x + half, y));
             DetailCurve dc = _doc.Create.NewDetailCurve(_view, l);
             _scope.Add(dc.Id);
+            _markerIds.Add(dc.Id);
             if (style != null) dc.LineStyle = style;
             return dc;
         }
@@ -1418,8 +2203,23 @@ namespace StructAutoDetailing
         /// </summary>
         private List<Reference> MakeMarkerRefs(List<TubeCenter> positions, bool vertical)
         {
-            List<DetailCurve> markers = new List<DetailCurve>();
+            List<Reference> refs = new List<Reference>();
+            List<TubeCenter> needMarker = new List<TubeCenter>();
+
             foreach (TubeCenter c in positions)
+            {
+                if (vertical && c.Axis == 2) continue;       // a level has no place in a row
+                if (!vertical && c.Axis == 1) continue;      // a position along the part has no place in a tier
+
+                // the element's own centre plane / face first; a marker line only where there is none
+                Reference own = NativeRefFor(c, vertical);
+                if (own != null) { refs.Add(own); _nativeUsed++; }
+                else needMarker.Add(c);
+            }
+            if (needMarker.Count == 0) return refs;
+
+            List<DetailCurve> markers = new List<DetailCurve>();
+            foreach (TubeCenter c in needMarker)
             {
                 try { markers.Add(CreateMarker(c.X, c.Y, vertical, _markerStyle)); }
                 catch (Exception ex) { _diag.AppendLine($"Marker failed: {ex.Message}"); }
@@ -1427,11 +2227,10 @@ namespace StructAutoDetailing
 
             _doc.Regenerate();
 
-            List<Reference> refs = new List<Reference>();
             foreach (DetailCurve dc in markers)
             {
                 Reference r = MarkerRef(dc);
-                if (r != null) refs.Add(r);
+                if (r != null) { refs.Add(r); _markersUsed++; }
             }
             return refs;
         }
@@ -1488,7 +2287,7 @@ namespace StructAutoDetailing
             }
             else
             {
-                _diag.AppendLine("Marker lines: Revit would not dimension to invisible lines - using the default (visible) style, drawn as small centre marks.");
+                _diag.AppendLine("Marker lines: Revit would not dimension to invisible lines - marker lines use the default style and are drawn in the background colour afterwards.");
             }
         }
 
@@ -1710,12 +2509,14 @@ namespace StructAutoDetailing
         private Result RunSection(ColumnDimChoice choice, List<DetectedGroup> groups, List<Element> members)
         {
             List<DetectedGroup> chosen = groups.Where(g => g.WantH || g.WantV).ToList();
+            _corbelGroupH = chosen.Any(g => g.IsCorbel && g.WantH);
+            _corbelGroupV = chosen.Any(g => g.IsCorbel && g.WantV);
 
             using (Transaction t = new Transaction(_doc, "Smart Dimensioning - section"))
             {
                 t.Start();
 
-                bool needMarkers = chosen.Count > 0 || choice.CentreLength || choice.CentreVertical;
+                bool needMarkers = chosen.Count > 0 || choice.CentreLength || choice.CentreVertical || choice.Corbel;
                 if (needMarkers)
                     ChooseMarkerStyle(_fLeft, _fRight, _leftX, _rightX, _topY, _colMidX, _colMidY);
 
@@ -1742,6 +2543,8 @@ namespace StructAutoDetailing
                         PlaceVertical("Overall width", new[] { _fTop.Ref, _fBottom.Ref }, new Reference[0],
                             ovTierX, _bottomY, _topY, choice.WidthLabel, 0));
                 }
+
+                ConcealMarkers();
 
                 t.Commit();
             }
@@ -1775,9 +2578,11 @@ namespace StructAutoDetailing
             if (g.WantH)
             {
                 string name = g.Title + " horizontal";
+                double rowL, rowR;
+                RowExtent(pts, out rowL, out rowR);
                 hOk = Place(name, () =>
                     PlaceHorizontal(name, new[] { _fLeft.Ref, _fRight.Ref }, MakeMarkerRefs(HPos(pts), true),
-                        rowY, _leftX, _rightX, _rightX, g.Label, 1));
+                        rowY, rowL, rowR, rowR, g.Label, 1));
                 if (hOk) _hIdx++;
             }
 
@@ -1886,15 +2691,27 @@ namespace StructAutoDetailing
                 Place(name + " link lines", () => { DrawLink(tierX, linkStartY, rowY, _leftX); return true; });
         }
 
-        /// <summary>CORBEL: outer faces of the side corbels (row) and of the top / bottom blocks (tier).</summary>
+        /// <summary>
+        /// CORBEL: the OUTER geometry of the side corbels (row) and of the top / bottom blocks (tier), like a ledge:
+        /// the outer face when Revit accepts it, otherwise a marker line at the exact outer position.
+        /// </summary>
         private void PlaceCorbelSection(ColumnDimChoice choice)
         {
-            bool haveSides = _parts.HasSideProjections;
-            bool haveEnds = _parts.HasEndProjections;
+            List<TubeCenter> outerH = _corbelGroupH ? new List<TubeCenter>() : CorbelOuterPoints();
+            List<TubeCenter> outerV = _corbelGroupV ? new List<TubeCenter>() : CorbelOuterPointsV();
+            bool haveSides = outerH.Count > 0;
+            bool haveEnds = outerV.Count > 0;
             if (!haveSides && !haveEnds)
             {
-                _diag.AppendLine("CORBEL skipped: no projecting corbels or blocks were found on the " + PartName + ".");
-                _skipped.Add("CORBEL - no projecting corbels or blocks were found");
+                if (_corbelGroupH || _corbelGroupV)
+                {
+                    _diag.AppendLine("CORBEL option not drawn twice: the ticked corbel family row already dimensions the outer faces.");
+                }
+                else
+                {
+                    _diag.AppendLine("CORBEL skipped: no projecting corbels or blocks were found on the " + PartName + ".");
+                    _skipped.Add("CORBEL - no projecting corbels or blocks were found");
+                }
                 return;
             }
 
@@ -1905,7 +2722,7 @@ namespace StructAutoDetailing
             if (haveSides)
             {
                 crH = Place("Corbel horizontal", () =>
-                    PlaceHorizontal("Corbel horizontal", new[] { _fLeft.Ref, _fRight.Ref }, CorbelSideRefs(false),
+                    PlaceHorizontal("Corbel horizontal", new[] { _fLeft.Ref, _fRight.Ref }, MakeMarkerRefs(outerH, true),
                         crRowY, _rowsLeftX, _rowsRightX, _rowsRightX, choice.CorbelLabel, 1));
                 if (crH) _hIdx++;
             }
@@ -1913,13 +2730,8 @@ namespace StructAutoDetailing
             if (haveEnds)
             {
                 crV = Place("Corbel vertical", () =>
-                {
-                    List<Reference> cands = new List<Reference>();
-                    if (_parts.TopBlockTop != null) cands.Add(_parts.TopBlockTop.Ref);
-                    if (_parts.BottomBlockBottom != null) cands.Add(_parts.BottomBlockBottom.Ref);
-                    return PlaceVertical("Corbel vertical", new[] { _fTop.Ref, _fBottom.Ref }, cands,
-                        crTierX, _bottomY, _topY, haveSides ? null : choice.CorbelLabel, 1);
-                });
+                    PlaceVertical("Corbel vertical", new[] { _fTop.Ref, _fBottom.Ref }, MakeMarkerRefs(outerV, false),
+                        crTierX, _bottomY, _topY, haveSides ? null : choice.CorbelLabel, 1));
                 if (crV) _vIdx++;
             }
 
@@ -1927,18 +2739,309 @@ namespace StructAutoDetailing
                 Place("Corbel link lines", () => { DrawLink(crTierX, _rowsBaseY, crRowY, _rowsLeftX); return true; });
         }
 
-        /// <summary>Candidate faces for the CORBEL row: corbel outer faces plus outer faces of projecting family instances.</summary>
-        private List<Reference> CorbelSideRefs(bool includeOverlappingSolids)
+        /// <summary>
+        /// The OUTER geometry of everything that projects past the sides of the body (corbel solids, corbel families,
+        /// plates ...): one point at the outermost left and one at the outermost right position. The outer face is the
+        /// reference when Revit accepts it; otherwise a marker line is drawn at the exact position - the way a ledge works.
+        /// </summary>
+        private List<TubeCenter> CorbelOuterPoints()
         {
-            List<Reference> cands = new List<Reference>();
+            List<TubeCenter> pts = new List<TubeCenter>();
             ColumnParts p = _parts;
-            if (p.LeftCorbelOuter != null) cands.Add(p.LeftCorbelOuter.Ref);
-            if (p.RightCorbelOuter != null) cands.Add(p.RightCorbelOuter.Ref);
-            if (includeOverlappingSolids)
-                foreach (FaceInfo f in p.OtherLeftFaces) cands.Add(f.Ref);
-            foreach (FaceInfo f in p.ProjectingLeft) cands.Add(f.Ref);
-            foreach (FaceInfo f in p.ProjectingRight) cands.Add(f.Ref);
-            return cands;
+            if (p == null) return pts;
+
+            double tol = SamePositionFt;
+            double leftX = _leftX, rightX = _rightX;
+            Reference leftRef = null, rightRef = null;
+
+            // faces first (they carry a reference), then plain positions that reach further out
+            List<FaceInfo> faces = new List<FaceInfo>();
+            faces.Add(p.LeftCorbelOuter);
+            faces.Add(p.RightCorbelOuter);
+            faces.AddRange(p.OtherLeftFaces);
+            faces.AddRange(p.ProjectingLeft);
+            faces.AddRange(p.ProjectingRight);
+            foreach (FaceInfo f in faces)
+            {
+                if (f == null || f.Origin == null) continue;
+                double x = f.Origin.DotProduct(_right);
+                if (x < leftX - tol) { leftX = x; leftRef = f.Ref; }
+                else if (x > rightX + tol) { rightX = x; rightRef = f.Ref; }
+            }
+
+            List<double> xs = new List<double>();
+            if (p.LeftCorbel != null) xs.Add(p.LeftCorbel.MinX);
+            if (p.RightCorbel != null) xs.Add(p.RightCorbel.MaxX);
+            if (p.ProjMinX < double.MaxValue) xs.Add(p.ProjMinX);
+            if (p.ProjMaxX > double.MinValue) xs.Add(p.ProjMaxX);
+            foreach (EnvBox b in _envelope) { xs.Add(b.X0); xs.Add(b.X1); }
+            foreach (double x in xs)
+            {
+                if (x < leftX - tol) { leftX = x; leftRef = null; }
+                else if (x > rightX + tol) { rightX = x; rightRef = null; }
+            }
+
+            if (leftX < _leftX - tol)
+                pts.Add(new TubeCenter { Axis = 1, X = leftX, Y = _colMidY, RefH = leftRef, NoNative = true, Source = "edge" });
+            if (rightX > _rightX + tol)
+                pts.Add(new TubeCenter { Axis = 1, X = rightX, Y = _colMidY, RefH = rightRef, NoNative = true, Source = "edge" });
+            return pts;
+        }
+
+        /// <summary>The same for the top / bottom blocks (a tier): the outermost top and bottom position.</summary>
+        private List<TubeCenter> CorbelOuterPointsV()
+        {
+            List<TubeCenter> pts = new List<TubeCenter>();
+            ColumnParts p = _parts;
+            if (p == null) return pts;
+
+            double tol = SamePositionFt;
+            double top = _topY, bottom = _bottomY;
+            Reference topRef = null, bottomRef = null;
+
+            if (p.TopBlockTop != null && p.TopBlockTop.Origin != null)
+            {
+                double y = p.TopBlockTop.Origin.DotProduct(_up);
+                if (y > top + tol) { top = y; topRef = p.TopBlockTop.Ref; }
+            }
+            if (p.BottomBlockBottom != null && p.BottomBlockBottom.Origin != null)
+            {
+                double y = p.BottomBlockBottom.Origin.DotProduct(_up);
+                if (y < bottom - tol) { bottom = y; bottomRef = p.BottomBlockBottom.Ref; }
+            }
+            if (p.TopBlock != null && p.TopBlock.MaxY > top + tol) { top = p.TopBlock.MaxY; topRef = null; }
+            if (p.BottomBlock != null && p.BottomBlock.MinY < bottom - tol) { bottom = p.BottomBlock.MinY; bottomRef = null; }
+
+            if (top > _topY + tol)
+                pts.Add(new TubeCenter { Axis = 2, X = _colMidX, Y = top, RefV = topRef, NoNative = true, Source = "edge" });
+            if (bottom < _bottomY - tol)
+                pts.Add(new TubeCenter { Axis = 2, X = _colMidX, Y = bottom, RefV = bottomRef, NoNative = true, Source = "edge" });
+            return pts;
+        }
+
+        /// <summary>
+        /// Where a row's dimension line starts and ends. A row that reaches past the part (corbel, ledge, notch ...)
+        /// carries its label beyond its last tick, so the label never lands on the last segment's value.
+        /// </summary>
+        private void RowExtent(List<TubeCenter> pts, out double left, out double right)
+        {
+            left = _leftX;
+            right = _rightX;
+            foreach (TubeCenter c in pts)
+            {
+                if (c.Axis == 2) continue;
+                if (c.X < left) left = c.X;
+                if (c.X > right) right = c.X;
+            }
+        }
+
+        // =====================================================================
+        //  Circle fallback: circle-looking bars / couplers / tubes that nothing else detected
+        // =====================================================================
+
+        /// <summary>
+        /// Looks at the geometry of the elements of the view (family instances of any kind, rebar couplers ... - not rebar,
+        /// which has its own rule) for full circles that face the view. A circle that no family group or bar group measures
+        /// gets a point at its exact centre: a marker line is drawn there and the dimension goes to it, never off centre.
+        /// One group per circle size, the biggest first (GC-1, GC-2 ...).
+        /// </summary>
+        private List<DetectedGroup> CircleFallbackGroups(List<Element> members, FamilyInstance main, List<DetectedGroup> existing)
+        {
+            List<DetectedGroup> result = new List<DetectedGroup>();
+            if (!CircleFallback) return result;
+
+            try
+            {
+                Dictionary<long, Element> pool = new Dictionary<long, Element>();
+                foreach (Element m in members)
+                    if (m != null) pool[m.Id.Value] = m;
+
+                BoundingBoxXYZ bb = main != null ? main.get_BoundingBox(null) : null;
+                if (bb != null)
+                {
+                    XYZ pad = new XYZ(CouplerSearchPadFt, CouplerSearchPadFt, CouplerSearchPadFt);
+                    Outline outline = new Outline(bb.Min - pad, bb.Max + pad);
+                    foreach (Element e in new FilteredElementCollector(_doc, _view.Id)
+                        .WhereElementIsNotElementType().WherePasses(new BoundingBoxIntersectsFilter(outline)))
+                        if (e != null && !pool.ContainsKey(e.Id.Value)) pool[e.Id.Value] = e;
+                }
+
+                Dictionary<long, DetectedGroup> ownerOf = new Dictionary<long, DetectedGroup>();
+                foreach (DetectedGroup g in existing)
+                    foreach (FamilyInstance fi in g.Instances) ownerOf[fi.Id.Value] = g;
+
+                List<CircleHit> hits = new List<CircleHit>();
+                int scanned = 0, withCircles = 0, covered = 0;
+                foreach (Element e in pool.Values)
+                {
+                    if (scanned >= CircleScanLimit) break;
+                    if (e is ElementType || e is Autodesk.Revit.DB.Structure.Rebar || e is CurveElement ||
+                        e is Dimension || e is TextElement || e is View) continue;
+
+                    DetectedGroup owner;
+                    ownerOf.TryGetValue(e.Id.Value, out owner);
+                    if (owner != null && (owner.IsHookMode || owner.Measure == MeasureTo.Edges)) continue;
+
+                    scanned++;
+                    List<CircleHit> found = CirclesOf(e);
+                    if (found.Count == 0) continue;
+                    withCircles++;
+
+                    if (owner != null)
+                    {
+                        // the family's own group measures the biggest circle facing the view; only a circle it misses is added
+                        CircleHit biggest = found.OrderByDescending(h => h.R).First();
+                        double cx, cy;
+                        string src;
+                        FamilyInstance fi = e as FamilyInstance;
+                        if (fi != null && TryGetCenter(fi, out cx, out cy, out src) && src == "circle centre" &&
+                            Math.Abs(cx - biggest.X) <= CircleCoveredFt && Math.Abs(cy - biggest.Y) <= CircleCoveredFt)
+                        {
+                            covered++;
+                            continue;
+                        }
+                        found = new List<CircleHit> { biggest };
+                    }
+
+                    foreach (CircleHit h in found)
+                        if (InsideAssemblyFootprint(h.X, h.Y)) hits.Add(h);
+                }
+
+                _diag.AppendLine($"Circle scan: {scanned} element(s) looked at, {withCircles} with circles facing the view, " +
+                                 $"{covered} already measured by their family group, {hits.Count} circle(s) left.");
+
+                result = BuildCircleGroups(hits);
+            }
+            catch (Exception ex) { _diag.AppendLine("Circle scan failed: " + ex.Message); }
+            return result;
+        }
+
+        /// <summary>True when the point lies inside the part as seen in the view (body, corbels, blocks), within about 9 mm.</summary>
+        private bool InsideAssemblyFootprint(double x, double y)
+        {
+            double tol = ProjectTolFt;
+            if (_envelope.Count == 0)
+                return x >= _leftX - tol && x <= _rightX + tol && y >= _bottomY - tol && y <= _topY + tol;
+            foreach (EnvBox b in _envelope)
+                if (x >= b.X0 - tol && x <= b.X1 + tol && y >= b.Y0 - tol && y <= b.Y1 + tol) return true;
+            return false;
+        }
+
+        /// <summary>Full circles that face the view, from the 3D geometry (Fine detail first, then the view's own geometry).</summary>
+        private List<CircleHit> CirclesOf(Element e)
+        {
+            List<CircleHit> hits = new List<CircleHit>();
+            Options[] sets =
+            {
+                new Options { DetailLevel = ViewDetailLevel.Fine, ComputeReferences = false, IncludeNonVisibleObjects = true },
+                new Options { View = _view, ComputeReferences = false, IncludeNonVisibleObjects = true }
+            };
+
+            foreach (Options opts in sets)
+            {
+                GeometryElement ge = null;
+                try { ge = e.get_Geometry(opts); } catch { }
+                if (ge == null) continue;
+
+                Dictionary<string, double[]> acc = new Dictionary<string, double[]>();
+                try
+                {
+                    foreach (GeometryObject o in FlattenGeometry(ge))
+                    {
+                        Arc a = o as Arc;
+                        if (a != null) { AddArc(a, acc); continue; }
+                        Solid s = o as Solid;
+                        if (s == null || s.Faces.Size == 0) continue;
+                        foreach (Edge ed in s.Edges)
+                            AddArc(ed.AsCurve() as Arc, acc);
+                    }
+                }
+                catch { }
+
+                foreach (double[] v in acc.Values)
+                    if (v[3] >= 0.97 * 2.0 * Math.PI * v[2])        // one full circle, or two half arcs that make one
+                        hits.Add(new CircleHit { X = v[0], Y = v[1], R = v[2], Source = e });
+                if (hits.Count > 0) break;
+            }
+            return hits;
+        }
+
+        /// <summary>Adds an arc that faces the view to the running total of its circle (key = centre, radius, depth).</summary>
+        private void AddArc(Arc a, Dictionary<string, double[]> acc)
+        {
+            if (a == null || Math.Abs(a.Normal.DotProduct(_dir)) < 0.98) return;
+            double rMm = a.Radius * 304.8;
+            if (rMm < CircleMinRadiusMm || rMm > CircleMaxRadiusMm) return;
+
+            double x = a.Center.DotProduct(_right), y = a.Center.DotProduct(_up), d = a.Center.DotProduct(_dir);
+            string key = Math.Round(x * 304.8 * 2.0) + "|" + Math.Round(y * 304.8 * 2.0) + "|" + Math.Round(rMm * 2.0) + "|" + Math.Round(d * 304.8);
+            double[] v;
+            if (!acc.TryGetValue(key, out v)) { v = new[] { x, y, a.Radius, 0.0 }; acc[key] = v; }
+            v[3] += a.Length;
+        }
+
+        /// <summary>One group per circle size (biggest first). Coaxial circles (a coupler and its bore) count once, as the bigger one.</summary>
+        private List<DetectedGroup> BuildCircleGroups(List<CircleHit> hits)
+        {
+            List<DetectedGroup> groups = new List<DetectedGroup>();
+
+            List<CircleHit> kept = new List<CircleHit>();
+            foreach (CircleHit h in hits.OrderByDescending(h => h.R))
+                if (!kept.Any(k => Math.Abs(k.X - h.X) <= CircleSameCentreFt && Math.Abs(k.Y - h.Y) <= CircleSameCentreFt))
+                    kept.Add(h);
+
+            int no = 0;
+            foreach (IGrouping<double, CircleHit> cls in kept.GroupBy(h => Math.Round(h.R * 304.8)).OrderByDescending(c => c.Key))
+            {
+                no++;
+                List<CircleHit> items = cls.ToList();
+                bool coupler = items.Any(h => LooksLikeCoupler(h.Source));
+                List<string> names = items.Where(h => h.Source != null).Select(h => SourceName(h.Source))
+                                          .Where(n => n.Length > 0).Distinct().Take(2).ToList();
+
+                DetectedGroup g = new DetectedGroup
+                {
+                    Key = "CIRC|" + (cls.Key * 2.0).ToString("0"),
+                    Kind = GroupKind.Embed,
+                    Precomputed = true,
+                    IsCircleFallback = true,
+                    IsCoupler = coupler,
+                    Count = items.Count,
+                    SortRank = 2,
+                    SortNumber = 1000 + no,
+                    Measure = MeasureTo.Centre,
+                    Label = (coupler ? "GC-" : "CIRCLE-") + no,
+                    Title = $"Circles d{cls.Key * 2.0:0} mm x{items.Count}" + (names.Count > 0 ? "  [" + string.Join(", ", names) + "]" : "") +
+                            "  - marker on each centre"
+                };
+                foreach (CircleHit h in items)
+                    g.Points.Add(new TubeCenter { X = h.X, Y = h.Y, Source = "circle centre (marker)", NoNative = true });
+                groups.Add(g);
+            }
+            return groups;
+        }
+
+        private static bool LooksLikeCoupler(Element e)
+        {
+            if (e == null) return false;
+            try
+            {
+                FamilyInstance fi = e as FamilyInstance;
+                if (fi != null && fi.Symbol != null && CouplerRegex.IsMatch((fi.Symbol.FamilyName ?? "") + " " + (fi.Symbol.Name ?? ""))) return true;
+                return e.Category != null && e.Category.Name != null && e.Category.Name.IndexOf("coupler", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
+        private static string SourceName(Element e)
+        {
+            try
+            {
+                FamilyInstance fi = e as FamilyInstance;
+                if (fi != null && fi.Symbol != null) return (fi.Symbol.FamilyName ?? "").Trim();
+                return e.Category != null ? (e.Category.Name ?? "").Trim() : "";
+            }
+            catch { return ""; }
         }
 
         /// <summary>Centre dimension (left | centre | right), optionally also vertical (top | centre | bottom).</summary>
@@ -1993,10 +3096,12 @@ namespace StructAutoDetailing
         private Result RunElevation(ColumnDimChoice choice, List<DetectedGroup> groups, List<Element> members)
         {
             List<DetectedGroup> chosen = groups.Where(g => g.WantH || g.WantV).ToList();
+            _corbelGroupH = chosen.Any(g => g.IsCorbel && g.WantH);
+            _corbelGroupV = chosen.Any(g => g.IsCorbel && g.WantV);
             _diag.AppendLine($"Elevation view: body {(_rightX - _leftX) * 304.8:0} wide x {(_topY - _bottomY) * 304.8:0} high.");
 
             bool needTiers = choice.Tier1 || choice.Tier2 || choice.Tier3 || choice.Tier4;
-            bool needMarkers = chosen.Count > 0 || choice.CentreLength;
+            bool needMarkers = chosen.Count > 0 || choice.CentreLength || choice.Corbel;
 
             using (Transaction t = new Transaction(_doc, "Smart Dimensioning - elevation"))
             {
@@ -2017,11 +3122,15 @@ namespace StructAutoDetailing
                 _hIdx = 0;
                 double firstRowY = double.NaN, firstRowEndX = _leftX, hooksRowY = double.NaN;
 
-                // ---------------- CORBEL row
+                // ---------------- CORBEL row: always the OUTER geometry of the corbels (face, or a marker at the exact position)
                 if (choice.Corbel)
                 {
-                    List<Reference> cands = CorbelSideRefs(true);
-                    if (cands.Count == 0)
+                    List<TubeCenter> outer = CorbelOuterPoints();
+                    if (_corbelGroupH)
+                    {
+                        _diag.AppendLine("CORBEL option not drawn twice: the ticked corbel family row already dimensions the outer faces.");
+                    }
+                    else if (outer.Count == 0)
                     {
                         _diag.AppendLine("CORBEL skipped: no projecting corbels were found on the " + PartName + ".");
                         _skipped.Add("CORBEL - no projecting corbels were found");
@@ -2030,7 +3139,7 @@ namespace StructAutoDetailing
                     {
                         double ry = RowYAt(_hIdx);
                         bool ok = Place("Corbel row", () =>
-                            PlaceHorizontal("Corbel row", new[] { _fLeft.Ref, _fRight.Ref }, cands, ry,
+                            PlaceHorizontal("Corbel row", new[] { _fLeft.Ref, _fRight.Ref }, MakeMarkerRefs(outer, true), ry,
                                 _rowsLeftX, _rowsRightX, _rowsRightX, choice.CorbelLabel, 1));
                         if (ok)
                         {
@@ -2076,9 +3185,11 @@ namespace StructAutoDetailing
                     double ry = RowYAt(_hIdx);
                     string name = g.Title + " horizontal";
                     List<TubeCenter> pts = g.Points;
+                    double rowL, rowR;
+                    RowExtent(pts, out rowL, out rowR);
                     bool ok = Place(name, () =>
                         PlaceHorizontal(name, new[] { _fLeft.Ref, _fRight.Ref }, MakeMarkerRefs(HPos(pts), true),
-                            ry, _leftX, _rightX, _rightX, g.Label, 1));
+                            ry, rowL, rowR, rowR, g.Label, 1));
                     if (!ok) continue;
 
                     _hIdx++;
@@ -2111,7 +3222,7 @@ namespace StructAutoDetailing
                         Draw = x =>
                         {
                             List<Reference> cands = new List<Reference>();
-                            cands.AddRange(corbelRefs);
+                            if (!_corbelGroupV) cands.AddRange(corbelRefs);   // a ticked corbel family tier already measures the corbel's outer levels
                             cands.AddRange(topHookRef);
                             return PlaceVertical("Tier 1", new[] { _fBottom.Ref, _fTop.Ref }, cands, x, _bottomY, _topY, null, 1);
                         }
@@ -2131,6 +3242,8 @@ namespace StructAutoDetailing
 
                 // heights of the ticked groups: bottom face -> each level. A group that has its own row is linked to
                 // it (and labelled there); a group without a row carries its label on the tier.
+                HashSet<string> picLevelKeys = new HashSet<string>();
+                HashSet<string> levelTiersDone = new HashSet<string>();
                 foreach (DetectedGroup g in chosen)
                 {
                     if (!g.WantV) continue;
@@ -2141,8 +3254,38 @@ namespace StructAutoDetailing
                         continue;
                     }
 
-                    List<TubeCenter> levels = VPos(g.Points);
-                    double lineTop = levels.Max(c => c.Y);
+                    // the levels of one tube type (CMS 2 ...) share ONE height tier, drawn from the first ticked level
+                    List<TubeCenter> tierPoints = g.Points;
+                    if (!string.IsNullOrEmpty(g.LevelKey))
+                    {
+                        if (!levelTiersDone.Add(g.LevelKey))
+                        {
+                            _diag.AppendLine($"{g.Title} vertical: its level is part of the height tier of the first {g.Label} level.");
+                            continue;
+                        }
+                        DetectedGroup levelGroup = g;
+                        tierPoints = chosen.Where(c => c.WantV && c.LevelKey == levelGroup.LevelKey)
+                                           .SelectMany(c => c.Points).ToList();
+                    }
+
+                    List<TubeCenter> levels = VPos(tierPoints);
+                    if (levels.Count == 0)
+                    {
+                        _diag.AppendLine($"{g.Title} height skipped: it has no levels, only positions along the length.");
+                        _skipped.Add(g.Title + " vertical - no levels found");
+                        continue;
+                    }
+                    bool isFeat = g.Kind == GroupKind.Feature || g.Measure == MeasureTo.EndPlane;   // top face | levels | bottom face
+                    if (g.Measure == MeasureTo.EndPlane)
+                    {
+                        string lk = string.Join("|", levels.Select(c => Math.Round(c.Y * 304.8).ToString("0")));
+                        if (!picLevelKeys.Add(lk))
+                        {
+                            _diag.AppendLine($"{g.Title} vertical: same heights as an earlier PIC row - drawn once.");
+                            continue;
+                        }
+                    }
+                    double lineTop = isFeat ? _topY : levels.Max(c => c.Y);
                     double ownRowY;
                     bool hasRow = groupRowY.TryGetValue(g, out ownRowY);
                     string tierName = g.Title + " vertical";
@@ -2154,8 +3297,9 @@ namespace StructAutoDetailing
                         RowY = hasRow ? ownRowY : double.NaN,
                         LinkStartY = lineTop,
                         LinkEndX = _leftX,
-                        Draw = x => PlaceVertical(tierName, new[] { _fBottom.Ref }, MakeMarkerRefs(levels, false),
-                            x, _bottomY, lineTop, tierLabel, 1)
+                        Draw = x => PlaceVertical(tierName,
+                            isFeat ? new[] { _fBottom.Ref, _fTop.Ref } : new[] { _fBottom.Ref },
+                            MakeMarkerRefs(levels, false), x, _bottomY, lineTop, tierLabel, 1)
                     });
                 }
 
@@ -2212,6 +3356,8 @@ namespace StructAutoDetailing
                         Place(job.Name + " link lines", () => { DrawLink(tierX, job.LinkStartY, job.RowY, job.LinkEndX); return true; });
                     }
                 }
+
+                ConcealMarkers();
 
                 t.Commit();
             }
@@ -2788,11 +3934,11 @@ namespace StructAutoDetailing
                 double x0, x1, y0, y1;
                 if (TryGetSymbolExtents(fi, includeNonVisible, out x0, out x1, out y0, out y1))
                 {
-                    drawn.Add(new TubeCenter { Tube = fi, X = (x0 + x1) / 2.0, Y = (y0 + y1) / 2.0, Z = HookWorldZ(fi), Source = "hook symbol in view" });
+                    drawn.Add(new TubeCenter { Tube = fi, X = (x0 + x1) / 2.0, Y = (y0 + y1) / 2.0, Z = HookWorldZ(fi), Source = "hook symbol in view", NativeTolMm = HookNativeTolMm });
                 }
                 else if (TryGetViewExtents(fi, out x0, out x1, out y0, out y1))
                 {
-                    fallback.Add(new TubeCenter { Tube = fi, X = (x0 + x1) / 2.0, Y = (y0 + y1) / 2.0, Z = HookWorldZ(fi), Source = "hook bounding box" });
+                    fallback.Add(new TubeCenter { Tube = fi, X = (x0 + x1) / 2.0, Y = (y0 + y1) / 2.0, Z = HookWorldZ(fi), Source = "hook bounding box", NativeTolMm = HookNativeTolMm });
                 }
             }
 
@@ -2872,6 +4018,9 @@ namespace StructAutoDetailing
                             if (qx > si.MaxX) si.MaxX = qx;
                             if (qy < si.MinY) si.MinY = qy;
                             if (qy > si.MaxY) si.MaxY = qy;
+                            double qd = q.DotProduct(_dir);
+                            if (qd < si.MinD) si.MinD = qd;
+                            if (qd > si.MaxD) si.MaxD = qd;
                         }
                     if (si.MinX <= si.MaxX && si.MinY <= si.MaxY) solids.Add(si);
                 }
@@ -2994,17 +4143,23 @@ namespace StructAutoDetailing
         // =====================================================================
 
         /// <summary>
-        /// Every rebar type that has vertical (end-on) bars in this view, each with one point per bar position.
-        /// No type name has to be typed: whatever is found is offered in the pop-up.
+        /// Every rebar type that has bars sticking OUT of the part (dowel bars), each with one point per bar.
+        /// Bars that stay inside the part are left out (ListInnerRebar = false): they are not drawn in the view, so a
+        /// dimension to them would point at nothing. No type name has to be typed: whatever is found is offered.
         /// </summary>
         private List<BarSet> GetBarSets(List<Element> members)
         {
             Dictionary<string, BarSet> sets = new Dictionary<string, BarSet>(StringComparer.OrdinalIgnoreCase);
+            HashSet<long> drawn = RebarDrawnInView();
+            int notDrawn = 0;
 
             foreach (Element m in members)
             {
                 Autodesk.Revit.DB.Structure.Rebar rb = m as Autodesk.Revit.DB.Structure.Rebar;
                 if (rb == null) continue;
+
+                // a bar that is not drawn in this view has nothing to dimension to
+                if (drawn != null && !drawn.Contains(rb.Id.Value)) { notDrawn++; continue; }
 
                 int count = 1;
                 try { count = Math.Max(1, rb.NumberOfBarPositions); } catch { }
@@ -3026,14 +4181,14 @@ namespace StructAutoDetailing
                     {
                         Line ln = c as Line;
                         if (ln == null) continue;
-                        if (Math.Abs(ln.Direction.DotProduct(_dir)) < 0.98) continue;   // only bars running along the view direction
 
-                        XYZ pt = ln.GetEndPoint(0);
-                        found.Add(new TubeCenter { X = pt.DotProduct(_right), Y = pt.DotProduct(_up), Source = "rebar" });
-                        hit = true;
+                        bool candidate;
+                        TubeCenter tc = BarPoint(ln, out candidate);
+                        if (candidate) hit = true;
+                        if (tc != null && (tc.Projecting || ListInnerRebar)) found.Add(tc);
                     }
 
-                    // all bars of one set run the same way: no end-on bar at the first position = none at all
+                    // all bars of one set run the same way: no straight bar along the view or the part at the first position = none at all
                     if (i == 0 && !hit) break;
                 }
                 if (found.Count == 0) continue;
@@ -3059,19 +4214,169 @@ namespace StructAutoDetailing
                         bset.Points.Add(c);
             }
 
+            if (notDrawn > 0)
+                _diag.AppendLine($"Rebar: {notDrawn} bar set(s) of the part are not drawn in this view and were ignored.");
+
             return sets.Values.OrderBy(s => s.TypeName, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        /// <summary>Ids of the rebar that is drawn in the active view (not hidden, category on). Null when the view cannot be asked.</summary>
+        private HashSet<long> RebarDrawnInView()
+        {
+            try
+            {
+                HashSet<long> ids = new HashSet<long>();
+                foreach (Element e in new FilteredElementCollector(_doc, _view.Id).OfClass(typeof(Autodesk.Revit.DB.Structure.Rebar)))
+                    if (!e.IsHidden(_view)) ids.Add(e.Id.Value);
+                return ids;
+            }
+            catch (Exception ex)
+            {
+                _diag.AppendLine("Could not list the rebar drawn in this view (" + ex.Message + ") - all bars of the part are considered.");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// The whole assembly as boxes in view coordinates: the body, the corbels / blocks cut from it and every
+        /// corbel family (M_Rectangular Corbel, M_Sloped Corbel ...) that is part of it.
+        /// </summary>
+        private void BuildEnvelope(List<Element> members, ColumnParts p)
+        {
+            _envelope.Clear();
+
+            EnvBox bodyBox = new EnvBox { X0 = _leftX, X1 = _rightX, Y0 = _bottomY, Y1 = _topY };
+            if (p != null && p.Body != null && p.Body.MinD <= p.Body.MaxD)
+            {
+                bodyBox.D0 = p.Body.MinD;
+                bodyBox.D1 = p.Body.MaxD;
+                bodyBox.HasDepth = true;
+            }
+            _envelope.Add(bodyBox);
+
+            if (p != null)
+            {
+                AddEnvelopeSolid(p.LeftCorbel);
+                AddEnvelopeSolid(p.RightCorbel);
+                AddEnvelopeSolid(p.TopBlock);
+                AddEnvelopeSolid(p.BottomBlock);
+            }
+
+            int families = 0;
+            foreach (Element m in members)
+            {
+                FamilyInstance fi = m as FamilyInstance;
+                if (fi == null || fi.Symbol == null || (_column != null && fi.Id.Equals(_column.Id))) continue;
+                if (!CorbelRegex.IsMatch((fi.Symbol.FamilyName ?? "") + " " + (fi.Symbol.Name ?? ""))) continue;
+
+                double x0, x1, y0, y1;
+                if (!TryGetViewExtents(fi, out x0, out x1, out y0, out y1)) continue;
+                EnvBox b = new EnvBox { X0 = x0, X1 = x1, Y0 = y0, Y1 = y1 };
+                double d0, d1;
+                if (TryGetExtents(fi, _dir, out d0, out d1)) { b.D0 = d0; b.D1 = d1; b.HasDepth = true; }
+                _envelope.Add(b);
+                families++;
+                if (p != null && (b.X0 < _leftX - SamePositionFt || b.X1 > _rightX + SamePositionFt)) p.FamilySides = true;
+            }
+
+            _diag.AppendLine($"Assembly outline for the bar test: {_envelope.Count} box(es) (body, corbel / block solids, {families} corbel famil{(families == 1 ? "y" : "ies")}).");
+        }
+
+        private void AddEnvelopeSolid(SolidInfo s)
+        {
+            if (s == null) return;
+            EnvBox b = new EnvBox { X0 = s.MinX, X1 = s.MaxX, Y0 = s.MinY, Y1 = s.MaxY };
+            if (s.MinD <= s.MaxD) { b.D0 = s.MinD; b.D1 = s.MaxD; b.HasDepth = true; }
+            _envelope.Add(b);
+        }
+
+        /// <summary>True when the point lies more than ProjectTolFt outside every box of the assembly.</summary>
+        private bool OutsideAssembly(double x, double y, double z)
+        {
+            if (_envelope.Count == 0) return false;
+            foreach (EnvBox b in _envelope)
+            {
+                if (x < b.X0 - ProjectTolFt || x > b.X1 + ProjectTolFt) continue;
+                if (y < b.Y0 - ProjectTolFt || y > b.Y1 + ProjectTolFt) continue;
+                if (b.HasDepth && (z < b.D0 - ProjectTolFt || z > b.D1 + ProjectTolFt)) continue;
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// A bar piece from A to B sticks out when one end (or both, crossing the whole assembly) lies outside it while the
+        /// piece still touches the assembly. aOut / bOut say which end is outside.
+        /// </summary>
+        private bool SticksOut(double xa, double ya, double za, double xb, double yb, double zb, out bool aOut, out bool bOut)
+        {
+            aOut = OutsideAssembly(xa, ya, za);
+            bOut = OutsideAssembly(xb, yb, zb);
+            if (!aOut && !bOut) return false;
+            if (aOut && bOut) return !OutsideAssembly((xa + xb) / 2.0, (ya + yb) / 2.0, (za + zb) / 2.0);
+            return true;
+        }
+
+        /// <summary>
+        /// One straight piece of a bar. It counts as a dowel bar only when one end sticks out of the WHOLE assembly (body,
+        /// corbels, blocks, corbel families - not just the body, so bars that end inside a corbel are not dowels).
+        /// End-on (along the view direction): its position. In the view plane and vertical / horizontal: the tip that sticks
+        /// out. Anything else is not a dowel bar (null).
+        /// candidate = the piece runs square to the view or along the part (so the rest of the set is worth looking at).
+        /// </summary>
+        private TubeCenter BarPoint(Line ln, out bool candidate)
+        {
+            candidate = false;
+            XYZ d = ln.Direction;
+            XYZ p0 = ln.GetEndPoint(0), p1 = ln.GetEndPoint(1);
+            double dd = Math.Abs(d.DotProduct(_dir)), du = Math.Abs(d.DotProduct(_up)), dr = Math.Abs(d.DotProduct(_right));
+
+            double x0 = p0.DotProduct(_right), y0 = p0.DotProduct(_up), z0 = p0.DotProduct(_dir);
+            double x1 = p1.DotProduct(_right), y1 = p1.DotProduct(_up), z1 = p1.DotProduct(_dir);
+            bool aOut, bOut;
+
+            if (dd >= 0.98)
+            {
+                candidate = true;
+                bool proj = SticksOut(x0, y0, z0, x1, y1, z1, out aOut, out bOut);
+                return new TubeCenter
+                {
+                    X = x0,
+                    Y = y0,
+                    Projecting = proj,
+                    Source = proj ? "dowel bar (end-on)" : "rebar"
+                };
+            }
+
+            if (du >= 0.98)
+            {
+                candidate = true;
+                if (!SticksOut(x0, y0, z0, x1, y1, z1, out aOut, out bOut)) return null;
+                double tipY = aOut && bOut ? Math.Max(y0, y1) : (aOut ? y0 : y1);
+                return new TubeCenter { X = (x0 + x1) / 2.0, Y = tipY, Projecting = true, Source = "dowel bar" };
+            }
+
+            if (dr >= 0.98)
+            {
+                candidate = true;
+                if (!SticksOut(x0, y0, z0, x1, y1, z1, out aOut, out bOut)) return null;
+                double tipX = aOut && bOut ? Math.Max(x0, x1) : (aOut ? x0 : x1);
+                return new TubeCenter { X = tipX, Y = (y0 + y1) / 2.0, Projecting = true, Source = "dowel bar" };
+            }
+
+            return null;
         }
 
         private void DescribeBarSets(List<BarSet> sets)
         {
             if (sets.Count == 0)
             {
-                _diag.AppendLine("Rebar: no bars running along the view direction (end-on) were found.");
+                _diag.AppendLine("Rebar: no dowel bars (bars sticking out of the part) were found.");
                 return;
             }
             foreach (BarSet s in sets)
                 _diag.AppendLine($"Rebar type '{s.TypeName}'" + (s.DiaMm > 0 ? $" (dia {s.DiaMm:0.#} mm)" : "") +
-                                 $": {s.Points.Count} end-on bar point(s).");
+                                 $": {s.Points.Count} bar point(s) kept, {s.Points.Count(p => p.Projecting)} projecting.");
         }
 
         private static bool InsideSolid(SolidInfo s, double x, double y)
@@ -3182,6 +4487,12 @@ namespace StructAutoDetailing
                 if (string.IsNullOrWhiteSpace(t3Label) || t3Label == "HEIGHT" || t3Label == "DEPTH")
                     t3Label = partKind == PartKind.Beam ? "DEPTH" : "HEIGHT";
 
+                // the top row of an elevation of a column is its WIDTH; on a wall or beam (and in a section) it is the LENGTH
+                bool columnElevation = elevation && partKind == PartKind.Column;
+                string lengthLabel = start.LengthLabel;
+                if (string.IsNullOrWhiteSpace(lengthLabel) || lengthLabel == "LENGTH" || lengthLabel == "WIDTH")
+                    lengthLabel = columnElevation ? "WIDTH" : "LENGTH";
+
                 Text = "Smart Dimensioning - " + KindName(partKind);
                 FormBorderStyle = WF.FormBorderStyle.FixedDialog;
                 StartPosition = WF.FormStartPosition.CenterScreen;
@@ -3263,7 +4574,8 @@ namespace StructAutoDetailing
 
                 // ---- the column itself
                 AddHeader(KindTitle(partKind) + " body", ref y);
-                AddRow("Overall length (horizontal)", start.OverallLength, start.LengthLabel, ref y, out _chkLength, out _txtLength);
+                AddRow("Overall " + (columnElevation ? "width" : "length") + " (horizontal)", start.OverallLength, lengthLabel,
+                       ref y, out _chkLength, out _txtLength);
                 if (!elevation)
                     AddRow("Overall width (vertical)", start.OverallWidth, start.WidthLabel, ref y, out _chkWidth, out _txtWidth);
                 AddRow("Centre dimension (left | centre | right)", start.CentreLength, start.CentreLabel, ref y, out _chkCentre, out _txtCentre);
@@ -3312,7 +4624,7 @@ namespace StructAutoDetailing
                 y = _rowsTop + groups.Count * 30 + 6;
 
                 if (groups.Count == 0)
-                    AddNote("No embeds or end-on rebar were found in the selected part.", ref y);
+                    AddNote("No embeds, dowel bars, notches or openings were found in the selected part.", ref y);
                 else
                     AddNote("The order of the rows is the stacking order: the first row is placed nearest the " + nm + ".", ref y);
 
@@ -3377,7 +4689,7 @@ namespace StructAutoDetailing
                     g.WantH = r.H.Checked;
                     g.WantV = r.V.Checked;
                     g.Label = r.Label.Text.Trim();
-                    if (g.Kind != GroupKind.Rebar && r.Measure.SelectedIndex >= 0)
+                    if (!g.FixedMeasure && r.Measure.SelectedIndex >= 0)
                         g.Measure = (MeasureTo)r.Measure.SelectedIndex;
                     ordered.Add(g);
                 }
@@ -3500,11 +4812,12 @@ namespace StructAutoDetailing
 
             private void AddGroupRow(DetectedGroup g)
             {
-                bool isBar = g.Kind == GroupKind.Rebar;
+                bool isBar = g.FixedMeasure;
                 GroupRow r = new GroupRow { Group = g };
 
-                r.Name = new WF.Label { Text = g.Title + (isBar ? "" : "  x" + g.Count), Left = 18, Width = 330, Height = 20, AutoEllipsis = true };
-                _tip.SetToolTip(r.Name, g.Title + (isBar ? "" : "  x" + g.Count));
+                bool showCount = !isBar || g.IsCorbel;
+                r.Name = new WF.Label { Text = g.Title + (showCount ? "  x" + g.Count : ""), Left = 18, Width = 330, Height = 20, AutoEllipsis = true };
+                _tip.SetToolTip(r.Name, g.Title + (showCount ? "  x" + g.Count : ""));
                 r.H = new WF.CheckBox { Left = 356, Width = 22, Height = 22, Checked = g.WantH };
                 r.V = new WF.CheckBox { Left = 398, Width = 22, Height = 22, Checked = g.WantV };
                 r.Label = new WF.TextBox { Left = 436, Width = 126, Text = g.Label ?? "" };
@@ -3512,13 +4825,17 @@ namespace StructAutoDetailing
                 r.Measure = new WF.ComboBox { Left = 570, Width = 156, DropDownStyle = WF.ComboBoxStyle.DropDownList };
                 if (isBar)
                 {
-                    r.Measure.Items.Add("Bar centre");
+                    r.Measure.Items.Add(g.Kind == GroupKind.Rebar ? "Bar centre" : g.IsCorbel ? "Outer faces" : g.IsCircleFallback ? "Circle centre" : "Face positions");
                     r.Measure.SelectedIndex = 0;
                     r.Measure.Enabled = false;
                 }
                 else
                 {
-                    r.Measure.Items.AddRange(new object[] { "Centre", "Top edge", "Hook slot - skip top", "Hook slot - all" });
+                    r.Measure.Items.AddRange(new object[]
+                    {
+                        "Centre", "Top edge", "Hook slot - skip top", "Hook slot - all",
+                        "End plane (inner end)", "Edges (both sides)"
+                    });
                     r.Measure.SelectedIndex = (int)g.Measure;
                 }
 

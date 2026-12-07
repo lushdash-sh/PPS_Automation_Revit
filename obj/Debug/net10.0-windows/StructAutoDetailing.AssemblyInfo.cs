@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("StructAutoDetailing")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+0f084b3aa78ad12c7b1e760c62f296e36c6de279")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+0dea57e6aa87fe810b06ce8066eab0716f4fc517")]
 [assembly: System.Reflection.AssemblyProductAttribute("StructAutoDetailing")]
 [assembly: System.Reflection.AssemblyTitleAttribute("StructAutoDetailing")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
