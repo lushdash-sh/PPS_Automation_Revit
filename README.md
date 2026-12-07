@@ -1,123 +1,195 @@
-# PPS_Automation_Revit
+# PPS Automation Revit
 
-Revit add-in for automating dimensions on precast concrete assemblies.
+PPS ShopTools is a Windows add-in for Autodesk Revit that automates
+dimensioning of precast concrete columns, beams, and walls.
 
-## Prerequisites
+The add-in provides one **Smart Dimensioning** command. It analyzes the selected
+part or assembly, presents the dimensions detected in the active view, and
+places the selected dimensions with labels.
 
-- Windows and Git.
-- Autodesk Revit 2025 installed on the development machine. This project
-  references the Revit API assemblies installed with Revit; the add-in must be
-  built against the Revit version it will run in.
-- Install the Windows x64 **.NET 10 SDK** from
-  [dotnet.microsoft.com/download](https://dotnet.microsoft.com/download).
-  The installed Revit 2025.5 API assemblies target .NET 10, so this project
-  targets `net10.0-windows`.
-- The project currently expects the Revit API at
-  `C:\Program Files\Autodesk\Revit 2025\RevitAPI.dll` and
-  `C:\Program Files\Autodesk\Revit 2025\RevitAPIUI.dll`.
+## Features
 
-If Revit is installed elsewhere, or you are targeting a different Revit year,
-edit the `RevitAPI` and `RevitAPIUI` `HintPath` values in
-`StructAutoDetailing.csproj` to point to that installation's matching API DLLs
+- Supports precast column, beam, and wall elements.
+- Supports Elevation, Section and Detail Plan views.
+- Selects the part or assembly before displaying the dimension options.
+- Builds the options list from geometry and reinforcement detected in the
+  selection.
+- Allows users to choose available dimensions, edit labels, and arrange
+  dimension rows where supported.
+- Reports dimensions or references that could not be placed in the active view.
+
+## Requirements and supported version
+
+### For development
+
+- Windows x64.
+- Autodesk Revit 2025 and its matching Revit API assemblies.
+- .NET 10 SDK for building this project.
+- Git to clone the repository.
+
+The project targets `net10.0-windows` and x64. The API references in
+`StructAutoDetailing.csproj` currently point to:
+
+```text
+C:\Program Files\Autodesk\Revit 2025\RevitAPI.dll
+C:\Program Files\Autodesk\Revit 2025\RevitAPIUI.dll
+```
+
+The referenced Revit API assemblies must match the Revit version/build against
+which the add-in will run. The project documentation targets the Revit 2025.5
+API/runtime. If Revit is installed elsewhere, update both `HintPath` values
 before building.
 
-## Clone, restore, and build
+### For customers
 
-Install Git, Revit 2025, and the .NET 10 SDK first. Then open PowerShell and run:
+- A compatible Revit 2025 installation is required.
+- Customers do not need Git, Visual Studio, the .NET SDK, or the Revit API DLLs
+  to install the built add-in.
+- Do not distribute `RevitAPI.dll` or `RevitAPIUI.dll`; Revit provides these
+  host assemblies.
+
+For other Revit major versions, build and test a version of the add-in against
+that version's API and runtime. Do not assume a DLL built for Revit 2025 is
+compatible with another Revit year.
+
+## Repository layout
+
+- `App.cs` — Revit application entry point and ribbon registration.
+- `SmartDimensioningCommand.cs` — unified Smart Dimensioning command.
+- `StructAutoDetailing.csproj` — target framework, architecture, and local API
+  references.
+- `StructAuto.addin` — local development manifest; its assembly path is
+  specific to the developer machine and must not be copied unchanged to
+  customers.
+- `commands/` — supporting Revit commands.
+
+## Build from source
+
+Clone the repository and build from PowerShell:
 
 ```powershell
 git clone https://github.com/lushdash-sh/PPS_Automation_Revit.git
-cd PPS_Automation_Revit
-dotnet --info
+Set-Location .\PPS_Automation_Revit
 dotnet restore .\StructAutoDetailing.csproj
-dotnet build .\StructAutoDetailing.csproj --configuration Debug
+dotnet build .\StructAutoDetailing.csproj --configuration Release
 ```
 
-`dotnet restore` restores NuGet dependencies declared by the project. It does
-not install the .NET SDK, Revit, or Revit API assemblies. The current project
-has no third-party `PackageReference` entries;
-the Revit API assemblies are supplied by the local Revit installation and are
-referenced through the project file.
-
-If it reports a missing Revit API DLL, correct the API `HintPath` values as
-described above.
-
-The output DLL is:
+The Release assembly is produced at:
 
 ```text
-bin\Debug\net10.0-windows\StructAutoDetailing.dll
+bin\Release\net10.0-windows\StructAutoDetailing.dll
 ```
 
-## Installation and deployment
+There are no third-party `PackageReference` dependencies in the project. The
+Revit API assemblies are resolved from the local Revit installation at build
+time and are not copied beside the add-in because their references have
+`Private` set to `false`.
 
-1. Ensure the target machine has the matching Revit version installed.
-2. Copy `bin\Debug\net10.0-windows\StructAutoDetailing.dll` to a permanent location on
-   that machine. For example, the following PowerShell commands install it
-   under the current user's Revit 2025 Addins folder:
+If the build reports that `RevitAPI.dll` or `RevitAPIUI.dll` cannot be found,
+confirm Revit 2025 is installed and that the `HintPath` values in the project
+file point to its API assemblies.
 
-   ```powershell
-   $revitYear = "2025"
-   $addinDir = Join-Path $env:APPDATA "Autodesk\Revit\Addins\$revitYear"
-   New-Item -ItemType Directory -Force -Path $addinDir
-   Copy-Item .\bin\Debug\net10.0-windows\StructAutoDetailing.dll $addinDir
+## Deploy to a customer PC
+
+Revit discovers add-ins through `.addin` manifest files. The manifest contains
+the full path to the add-in DLL and the class Revit loads.
+
+### Recommended: per-user installation
+
+Install separately for each Windows user. This normally does not require
+administrator access.
+
+1. Close Revit.
+2. Copy `StructAutoDetailing.dll` from the Release output to a stable location
+   on the customer's PC. For example:
+
+   ```text
+   %LOCALAPPDATA%\PPS\SmartDimensioning\StructAutoDetailing.dll
    ```
 
-3. Create `StructAutoDetailing.addin` in `$addinDir`. In the manifest below,
-   replace `YOUR_4_CHARACTER_VENDOR_ID` with your own four-character vendor
-   identifier, and `YOUR_NAME_OR_ORGANIZATION` with your own name or
-   organization. Set `<Assembly>` to the full local path of the DLL copied in
-   step 2. Keep `<FullClassName>` as shown; it identifies the add-in entry
-   point in this project.
+3. Create the Revit 2025 add-ins folder if it does not exist:
+
+   ```text
+   %APPDATA%\Autodesk\Revit\Addins\2025
+   ```
+
+4. Create `StructAutoDetailing.addin` in that folder. Replace the example
+   assembly path with the actual expanded path on that PC:
 
    ```xml
    <?xml version="1.0" encoding="utf-8"?>
    <RevitAddIns>
      <AddIn Type="Application">
-       <Name>StructAuto Detailing UI</Name>
-       <Assembly>C:\Users\YOUR_USER\AppData\Roaming\Autodesk\Revit\Addins\2025\StructAutoDetailing.dll</Assembly>
+       <Name>PPS Smart Dimensioning</Name>
+       <Assembly>C:\Users\Customer\AppData\Local\PPS\SmartDimensioning\StructAutoDetailing.dll</Assembly>
        <AddInId>b84a9e25-15a0-410a-814a-71eaec8b6c45</AddInId>
        <FullClassName>StructAutoDetailing.App</FullClassName>
-       <VendorId>YOUR_4_CHARACTER_VENDOR_ID</VendorId>
-       <VendorDescription>YOUR_NAME_OR_ORGANIZATION</VendorDescription>
+       <VendorId>ABCD</VendorId>
+       <VendorDescription>Your organization</VendorDescription>
      </AddIn>
    </RevitAddIns>
    ```
 
-   The example `<Assembly>` path is a placeholder: replace it with the actual
-   absolute path for the Windows user and Revit year on the target machine. Keep
-   the same `<AddInId>` for subsequent updates to this add-in; use a new GUID
-   only when creating a separate add-in identity.
+   Replace `ABCD` with the publisher's valid four-character vendor identifier
+   and update the vendor description. Keep the same `AddInId` when issuing
+   updates to this product; use a different GUID only for a separate add-in.
+   The assembly path must be a real absolute path; do not leave the example
+   customer name or use the developer's path from the checked-in manifest.
 
-4. Save the manifest as
-   `%appdata%\Autodesk\Revit\Addins\[Year]\StructAutoDetailing.addin` (use the
-   actual Revit year, such as `2025`).
-5. Restart Revit. The add-in should appear on the **PPS Shop Tools** ribbon tab.
+5. Start Revit. The **PPS Shop Tools** tab should contain the **Smart
+   Dimensioning** button.
 
-The DLL does not need to be rebuilt for a user's Windows profile path. The
-manifest's `<Assembly>` element must point to the DLL's actual path on each
-target machine. The build does, however, use local Revit API paths from the
-project file, which must exist on the build machine.
+### Machine-wide installation
 
-## How to operate
+An installer can install the DLL in a protected product folder such as
+`C:\Program Files\PPS\SmartDimensioning` and place the manifest in:
 
-1. Open an **Elevation**, **Section**, or **Detail** view of a precast assembly.
-2. Ensure the view is clear of previous manual dimensioning. The beam command
-   can clean up its own previous runs.
-3. Open the **PPS Shop Tools** ribbon tab.
-4. Click **Smart Column Dimensioning**, **Smart Wall Dimensioning** or **Smart Beam Dimensioning**.
-5. When prompted, select the main column or assembly in the view.
-6. The column command analyzes assembly members and nearby visible families and
-   rebar before showing the dimension options, including components not assigned
-   to the assembly. It lists only detected options and adds editable rows for
-   additional family geometry and end-on rebar groups.
-7. Choose the available dimensions and labels; the command places dimension rows
-   and tiers according to the detected geometry and implemented detailing rules.
+```text
+C:\ProgramData\Autodesk\Revit\Addins\2025
+```
 
-## Current progress and scope
+This makes the add-in available to all Windows users on that PC and generally
+requires administrator privileges.
 
-- **Columns and walls:** In progress. The current effort uses reference planes as a source of detecting the dimensions. We plan to implement geometry
-  to detect concrete dimensions and nested embeds, including corbels, lifting
-  hooks, and dowels, for automated dimension tiers.
-- **Beams:** Elevation-view dimensioning is also in progress.
-- **Future scope:** Expand and stabilize the logic for **Section** views and
-  **Plan detail** views after elevation workflows are complete.
+### Installer and updates
+
+For commercial distribution, package the DLL and manifest in an installer
+(for example, an MSI or Inno Setup installer). The installer should:
+
+- Detect or ask for the supported Revit year.
+- Copy the DLL to a stable installation folder.
+- Write the `.addin` manifest with the correct absolute assembly path.
+- Use the product's stable AddInId and valid vendor identity.
+- Support upgrades and uninstalling both the manifest and DLL.
+
+Close Revit before replacing an installed DLL. Do not include PDB files,
+`bin`/`obj` intermediate files, or Autodesk's Revit API DLLs in the customer
+package. For a managed commercial release, sign the installer and add-in with
+the publisher's code-signing certificate and test the installer on a clean PC
+with only the supported Revit version installed.
+
+## Using Smart Dimensioning
+
+1. Open a column, beam, or wall view in Elevation, Section, Detail, Floor Plan,
+   Engineering Plan, or Ceiling Plan.
+2. Open **PPS Shop Tools** and click **Smart Dimensioning**.
+3. Select the part or assembly in the active view.
+4. Review the detected dimensions in the options dialog. Choose the dimensions
+   to place, edit labels, and arrange rows where those controls are available.
+5. Confirm the dialog. The command creates the selected dimensions and labels
+   in the active view and reports any items it cannot place.
+
+## Troubleshooting
+
+- **Button is missing:** Confirm the `.addin` manifest is in the add-ins folder
+  for the installed Revit year, its `<Assembly>` path exists, and Revit was
+  restarted after installation.
+- **Add-in fails to load:** Confirm the customer has a compatible Revit 2025
+  build, the DLL targets the correct Revit API/runtime, and the manifest's
+  `<FullClassName>` is `StructAutoDetailing.App`.
+- **Build cannot find the Revit API:** Install the matching Revit version on
+  the development PC or correct the API `HintPath` entries in
+  `StructAutoDetailing.csproj`.
+- **A dimension is not offered or placed:** Confirm the selected component is
+  visible in the active view and review the command's diagnostics. Detection
+  and valid dimension references depend on the element geometry and view.
