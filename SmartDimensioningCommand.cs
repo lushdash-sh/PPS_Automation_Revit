@@ -129,7 +129,7 @@ namespace StructAutoDetailing
         private int _nativeUsed, _markersUsed;
 
         // the part being dimensioned
-        private FamilyInstance _column;
+        private Element _column;   // the body of the part: a family instance, or a system wall / floor
         private ColumnParts _parts;
         private FaceInfo _fLeft, _fRight, _fTop, _fBottom;
         private double _leftX, _rightX, _topY, _bottomY;
@@ -369,11 +369,11 @@ namespace StructAutoDetailing
 
                 // ---- 2. Analyse it: members, main column body and its faces
                 List<Element> members = CollectMembers(picked);
-                FamilyInstance mainColumn = FindMainColumn(members);
+                Element mainColumn = FindMainColumn(members);
                 if (mainColumn == null)
                 {
                     TaskDialog.Show("Error",
-                        "No main body (a family instance with solid geometry) was found in the selected part.\n" +
+                        "No main body (a family instance, wall or floor with solid geometry) was found in the selected part.\n" +
                         "Pick the element itself or its assembly.");
                     return Result.Failed;
                 }
@@ -388,10 +388,13 @@ namespace StructAutoDetailing
 
                 if (left == null || right == null || top == null || bottom == null)
                 {
+                    string bodyInfo = DescribeBodyForError(mainColumn, members);
                     TaskDialog.Show("Error",
                         "Could not find all four faces of the " + PartName + " in this view.\n" +
                         $"Left: {(left != null)}, Right: {(right != null)}, Top: {(top != null)}, Bottom: {(bottom != null)}\n" +
-                        "Check that the view looks straight at the " + PartName + " (not rotated) and that it is visible in the view.");
+                        bodyInfo + "\n" +
+                        "Check that the view looks straight at the " + PartName + " (not rotated) and that it is visible in the view. " +
+                        "If the body used above is not the panel itself (a hook, an embed, a bar ...), pick the panel or its assembly again.");
                     return Result.Failed;
                 }
 
@@ -404,7 +407,7 @@ namespace StructAutoDetailing
                 _colMidX = (_leftX + _rightX) / 2.0;
                 _colMidY = (_topY + _bottomY) / 2.0;
 
-                _diag.AppendLine($"Main body: {mainColumn.Symbol.FamilyName}. Body in view: " +
+                _diag.AppendLine($"Main body: {BodyTypeLabel(mainColumn)}. Body in view: " +
                                  $"{(_rightX - _leftX) * 304.8:0} x {(_topY - _bottomY) * 304.8:0} mm. Members analysed: {members.Count}.");
                 DescribeParts(parts, _leftX, _topY);
                 _diag.AppendLine($"Part type: {KindTitle(_partKind)} ({kindHow}).");
@@ -476,12 +479,12 @@ namespace StructAutoDetailing
         /// Column / wall / beam. Order: a single clear name match (family, type, assembly) -> proportions of the
         /// body -> Revit category. The pop-up lets the user override the result.
         /// </summary>
-        private PartKind ClassifyPart(FamilyInstance main, ColumnParts parts, Element picked, out string how)
+        private PartKind ClassifyPart(Element main, ColumnParts parts, Element picked, out string how)
         {
             List<string> names = new List<string>();
             try
             {
-                if (main.Symbol != null) { names.Add(main.Symbol.FamilyName); names.Add(main.Symbol.Name); }
+                names.AddRange(TypeNamesOf(main));
                 if (picked != null && (picked is AssemblyInstance || picked.Id.Equals(main.Id))) names.Add(picked.Name);
                 ElementId aid = main.AssemblyInstanceId;
                 if (aid != null && aid != ElementId.InvalidElementId)
@@ -529,7 +532,7 @@ namespace StructAutoDetailing
         /// Plate standing on its edge = wall; long and vertical = column; long and horizontal = beam.
         /// The extents are measured along the element's own axes when they are vertical / horizontal.
         /// </summary>
-        private PartKind KindFromGeometry(FamilyInstance main, ColumnParts parts)
+        private PartKind KindFromGeometry(Element main, ColumnParts parts)
         {
             try
             {
@@ -558,7 +561,7 @@ namespace StructAutoDetailing
                 XYZ[] axes = { XYZ.BasisX, XYZ.BasisY, XYZ.BasisZ };
                 try
                 {
-                    Transform tf = main.GetTransform();
+                    Transform tf = BodyTransform(main);
                     if (tf != null && Math.Max(Math.Abs(tf.BasisX.Z), Math.Max(Math.Abs(tf.BasisY.Z), Math.Abs(tf.BasisZ.Z))) > 0.95)
                         axes = new[] { tf.BasisX, tf.BasisY, tf.BasisZ };
                 }
@@ -692,7 +695,7 @@ namespace StructAutoDetailing
         {
             try
             {
-                FamilyInstance body = FindMainColumn(byId.Values.ToList());
+                Element body = FindMainColumn(byId.Values.ToList());
                 if (body == null) return;
                 BoundingBoxXYZ bb = body.get_BoundingBox(null);
                 if (bb == null) return;
@@ -751,31 +754,102 @@ namespace StructAutoDetailing
             catch { }
         }
 
-        /// <summary>The column body = the biggest family instance of the part (by bounding box volume).</summary>
-        private static FamilyInstance FindMainColumn(List<Element> members)
+        /// <summary>
+        /// The part's body = the biggest family instance of the part (by bounding box volume). A system wall or floor
+        /// (a precast panel modelled with Revit's own Wall / Floor type) counts as a body too: it is not a family
+        /// instance, but its faces are dimensioned in exactly the same way.
+        /// </summary>
+        private static Element FindMainColumn(List<Element> members)
         {
-            FamilyInstance best = null;
+            Element best = null;
             double bestScore = -1;
             foreach (Element m in members)
             {
-                FamilyInstance fi = m as FamilyInstance;
-                if (fi == null) continue;
-                BoundingBoxXYZ bb = fi.get_BoundingBox(null);
+                if (!IsBodyCandidate(m)) continue;
+                BoundingBoxXYZ bb = m.get_BoundingBox(null);
                 if (bb == null) continue;
                 XYZ d = bb.Max - bb.Min;
                 double score = Math.Abs(d.X * d.Y * d.Z);
-                if (fi.Category != null && fi.Category.Id.Value == (long)BuiltInCategory.OST_StructuralColumns)
+                if (m.Category != null && m.Category.Id.Value == (long)BuiltInCategory.OST_StructuralColumns)
                     score *= 1.25;    // only a tie-break towards real structural columns
-                if (score > bestScore) { bestScore = score; best = fi; }
+                if (score > bestScore) { bestScore = score; best = m; }
             }
             return best;
+        }
+
+        /// <summary>Family instances (as always) and Revit's own walls and floors can be the body of a part.</summary>
+        private static bool IsBodyCandidate(Element e)
+        {
+            return e is FamilyInstance || e is Wall || e is Floor;
+        }
+
+        /// <summary>Family name and type name of the body: a family instance's symbol, a wall's type, any other element's type.</summary>
+        private static string[] TypeNamesOf(Element e)
+        {
+            try
+            {
+                FamilyInstance fi = e as FamilyInstance;
+                if (fi != null)
+                    return fi.Symbol != null ? new[] { fi.Symbol.FamilyName, fi.Symbol.Name } : new string[0];
+
+                Wall w = e as Wall;
+                if (w != null && w.WallType != null) return new[] { w.WallType.FamilyName, w.WallType.Name };
+
+                ElementType et = e.Document != null ? e.Document.GetElement(e.GetTypeId()) as ElementType : null;
+                if (et != null) return new[] { et.FamilyName, et.Name };
+            }
+            catch { }
+            return new string[0];
+        }
+
+        private static string BodyTypeLabel(Element e)
+        {
+            return string.Join(" : ", TypeNamesOf(e).Where(x => !string.IsNullOrWhiteSpace(x)));
+        }
+
+        private static Transform BodyTransform(Element e)
+        {
+            FamilyInstance fi = e as FamilyInstance;
+            return fi != null ? fi.GetTransform() : null;
+        }
+
+        /// <summary>One line for the error pop-up: which element was used as the body and what its geometry gives in this view.</summary>
+        private string DescribeBodyForError(Element body, List<Element> members)
+        {
+            try
+            {
+                string cat = body.Category != null ? body.Category.Name : "no category";
+                int solids = 0, planar = 0, withRef = 0;
+                Options opts = new Options { ComputeReferences = true, View = _view };
+                foreach (GeometryObject o in FlattenGeometry(body.get_Geometry(opts)))
+                {
+                    Solid sd = o as Solid;
+                    if (sd == null || sd.Faces.Size == 0) continue;
+                    solids++;
+                    foreach (Face f in sd.Faces)
+                    {
+                        PlanarFace pf = f as PlanarFace;
+                        if (pf == null) continue;
+                        planar++;
+                        if (pf.Reference != null) withRef++;
+                    }
+                }
+                string line = $"Body used: {cat} - {BodyTypeLabel(body)} (id {body.Id.Value}); {solids} solid(s), " +
+                              $"{planar} planar face(s), {withRef} of them with a reference; {members.Count} member(s) in the part.";
+                _diag.AppendLine(line);
+                return line;
+            }
+            catch (Exception ex)
+            {
+                return "Body used: could not be described (" + ex.Message + ").";
+            }
         }
 
         /// <summary>
         /// Lists every embed family type (grouped by family + type) and every rebar type with end-on bars
         /// (grouped by where the bars sit). This is what the pop-up is built from.
         /// </summary>
-        private List<DetectedGroup> BuildGroups(List<Element> members, FamilyInstance main, ColumnParts parts, bool elevation)
+        private List<DetectedGroup> BuildGroups(List<Element> members, Element main, ColumnParts parts, bool elevation)
         {
             List<DetectedGroup> list = new List<DetectedGroup>();
             Dictionary<string, DetectedGroup> byKey = new Dictionary<string, DetectedGroup>();
@@ -1323,10 +1397,10 @@ namespace StructAutoDetailing
             return p;
         }
 
-        private string DescribeFindings(FamilyInstance column, ColumnParts p, List<DetectedGroup> groups)
+        private string DescribeFindings(Element column, ColumnParts p, List<DetectedGroup> groups)
         {
             StringBuilder sb = new StringBuilder();
-            sb.Append($"{KindTitle(_partKind)}: {column.Symbol.FamilyName} : {column.Symbol.Name}   -   body in this view {(_rightX - _leftX) * 304.8:0} x {(_topY - _bottomY) * 304.8:0} mm");
+            sb.Append($"{KindTitle(_partKind)}: {BodyTypeLabel(column)}   -   body in this view {(_rightX - _leftX) * 304.8:0} x {(_topY - _bottomY) * 304.8:0} mm");
 
             List<string> proj = new List<string>();
             if (p.LeftCorbel != null) proj.Add("left corbel");
@@ -1633,7 +1707,7 @@ namespace StructAutoDetailing
         /// Elevation views: tubes seen end-on (the circles of CMS 2) are split by tube type and level, 1, 2, 3 ... from the
         /// bottom, so each level becomes its own row. A type that has only one level is left alone.
         /// </summary>
-        private Dictionary<long, int> NumberTubeLevels(List<Element> members, FamilyInstance main, Dictionary<long, int> picNoOf)
+        private Dictionary<long, int> NumberTubeLevels(List<Element> members, Element main, Dictionary<long, int> picNoOf)
         {
             Dictionary<long, int> map = new Dictionary<long, int>();
             Dictionary<string, bool> sleeveType = new Dictionary<string, bool>();
@@ -1813,35 +1887,40 @@ namespace StructAutoDetailing
         /// Reference for the middle of the column: the family's own centre plane when Revit accepts it AND it gives
         /// two equal halves, otherwise a marker line placed exactly midway between the left and right faces.
         /// </summary>
-        private Reference GetColumnCentreRef(FamilyInstance column, FaceInfo left, FaceInfo right, Line line,
+        private Reference GetColumnCentreRef(Element body, FaceInfo left, FaceInfo right, Line line,
             double midX, double midY, out string how)
         {
             how = "";
-            try
+            // a system wall / floor has no family centre plane: it goes straight to the marker line below
+            FamilyInstance column = body as FamilyInstance;
+            if (column != null)
             {
-                bool useLeftRight = Math.Abs(column.HandOrientation.DotProduct(_right)) >=
-                                    Math.Abs(column.FacingOrientation.DotProduct(_right));
-                IList<Reference> list = column.GetReferences(useLeftRight
-                    ? FamilyInstanceReferenceType.CenterLeftRight
-                    : FamilyInstanceReferenceType.CenterFrontBack);
-
-                if (list != null && list.Count > 0)
+                try
                 {
-                    ReferenceArray arr = new ReferenceArray();
-                    arr.Append(left.Ref);
-                    arr.Append(list[0]);
-                    arr.Append(right.Ref);
+                    bool useLeftRight = Math.Abs(column.HandOrientation.DotProduct(_right)) >=
+                                        Math.Abs(column.FacingOrientation.DotProduct(_right));
+                    IList<Reference> list = column.GetReferences(useLeftRight
+                        ? FamilyInstanceReferenceType.CenterLeftRight
+                        : FamilyInstanceReferenceType.CenterFrontBack);
 
-                    List<double> segs;
-                    if (TryDimensionSegments(arr, line, out segs) && segs.Count == 2 &&
-                        Math.Abs(segs[0] - segs[1]) < 0.005 && segs.All(v => v >= MinSegmentFt))
+                    if (list != null && list.Count > 0)
                     {
-                        how = "column centre plane";
-                        return list[0];
+                        ReferenceArray arr = new ReferenceArray();
+                        arr.Append(left.Ref);
+                        arr.Append(list[0]);
+                        arr.Append(right.Ref);
+
+                        List<double> segs;
+                        if (TryDimensionSegments(arr, line, out segs) && segs.Count == 2 &&
+                            Math.Abs(segs[0] - segs[1]) < 0.005 && segs.All(v => v >= MinSegmentFt))
+                        {
+                            how = "column centre plane";
+                            return list[0];
+                        }
                     }
                 }
+                catch { }
             }
-            catch { }
 
             List<Reference> refs = MakeMarkerRefs(new List<TubeCenter> { new TubeCenter { X = midX, Y = midY } }, true);
             how = "marker line";
@@ -2459,7 +2538,7 @@ namespace StructAutoDetailing
         /// The four side faces of the column body as seen in the view. The largest face in each direction
         /// is used, so a wider head block or small recesses never get picked by mistake.
         /// </summary>
-        private void FindColumnFaces(FamilyInstance column, out FaceInfo left, out FaceInfo right,
+        private void FindColumnFaces(Element column, out FaceInfo left, out FaceInfo right,
             out FaceInfo top, out FaceInfo bottom)
         {
             left = right = top = bottom = null;
@@ -2845,7 +2924,7 @@ namespace StructAutoDetailing
         /// gets a point at its exact centre: a marker line is drawn there and the dimension goes to it, never off centre.
         /// One group per circle size, the biggest first (GC-1, GC-2 ...).
         /// </summary>
-        private List<DetectedGroup> CircleFallbackGroups(List<Element> members, FamilyInstance main, List<DetectedGroup> existing)
+        private List<DetectedGroup> CircleFallbackGroups(List<Element> members, Element main, List<DetectedGroup> existing)
         {
             List<DetectedGroup> result = new List<DetectedGroup>();
             if (!CircleFallback) return result;
@@ -3585,7 +3664,7 @@ namespace StructAutoDetailing
         /// Downward-facing horizontal faces of the column body between its top and bottom that reach the
         /// column's side extremes (the underside of a head block, for example). Each is tested against Revit.
         /// </summary>
-        private void CollectColumnStepFaces(FamilyInstance column, double colTopZ, double colBottomZ,
+        private void CollectColumnStepFaces(Element column, double colTopZ, double colBottomZ,
             Reference bottomFace, Reference topFace, List<Tuple<Reference, double>> sink)
         {
             Options opts = new Options { ComputeReferences = true, View = _view };
@@ -3646,7 +3725,7 @@ namespace StructAutoDetailing
         //  Elevation harvesting (corbels, hooks, dowels)
         // =====================================================================
 
-        private void HarvestBackViewEmbeds(List<Element> elementsToProcess, FamilyInstance mainColumn, double colBottomZ, double colTopZ,
+        private void HarvestBackViewEmbeds(List<Element> elementsToProcess, Element mainColumn, double colBottomZ, double colTopZ,
             Reference bottomFace, Reference topFace,
             out List<Reference> topHookRef, out List<Reference> lowerHookRefs, out List<Reference> corbelRefs,
             out Reference extremeBottomDowel)
@@ -3995,7 +4074,7 @@ namespace StructAutoDetailing
         /// Splits the column geometry into the body (largest solid) and any projecting solids
         /// (side corbels / top and bottom blocks), and finds the faces to dimension to.
         /// </summary>
-        private ColumnParts AnalyseColumn(FamilyInstance column)
+        private ColumnParts AnalyseColumn(Element column)
         {
             ColumnParts p = new ColumnParts();
             try
@@ -4894,7 +4973,8 @@ namespace StructAutoDetailing
     public class SectionAssemblyFilter : ISelectionFilter
     {
         public bool AllowElement(Element elem) =>
-            elem is FamilyInstance || elem is AssemblyInstance || elem is Autodesk.Revit.DB.Structure.Rebar;
+            elem is FamilyInstance || elem is AssemblyInstance || elem is Autodesk.Revit.DB.Structure.Rebar ||
+            elem is Wall || elem is Floor;
         public bool AllowReference(Reference reference, XYZ position) => false;
     }
 }
